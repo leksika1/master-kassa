@@ -8,6 +8,7 @@ from sqlalchemy import select
 from master_kassa.db.models import Notification, PaymentOp, WorkOrder, now, utc
 from master_kassa.domain.states import OperationStatus, Purpose
 
+from .claims import proposal_card
 from .keyboards import button, keyboard, limit_keyboard
 from .texts import ACCEPT_CHECKOUT, START_CONSENT, money
 
@@ -75,6 +76,18 @@ def render(notification, fake: bool):
         text = f"Нужно сверить результат в ЮKassa ({subject}). Код операции {data['operation_key']}."
     elif kind == "overdue":
         text = f"Клиент ещё не оплатил ({subject})."
+    elif kind == "claim_proposal":
+        text, markup = proposal_card(data)
+    elif kind == "claim_resolution":
+        text = f"Претензия №{data['claim_id']}. {data['message']}"
+    elif kind == "refund_status":
+        text = f"Возврат {price} выполнен." if data["status"] == "succeeded" else f"Возврат {price} отменён."
+        if data.get("claim_id"):
+            text = f"Претензия №{data['claim_id']}. {text}"
+        if data.get("fiscal"):
+            text += f" Фискальный документ №{data['fiscal']}."
+        if data.get("message") and data["status"] == "succeeded":
+            text += f"\n{data['message']}"
     else:
         raise ValueError("Unknown notification kind")
     return prefix + text, markup

@@ -17,6 +17,28 @@ class ChatCompletions:
     async def close(self):
         await self._client.close()
 
+    async def tool_turn(self, messages: list[dict], tools: list[dict]) -> dict:
+        def scrub(value):
+            if isinstance(value, str):
+                return self._redact(value)
+            if isinstance(value, dict):
+                return {key: scrub(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [scrub(item) for item in value]
+            return value
+
+        try:
+            result = await self._client.chat.completions.create(
+                model=self._redact(self.model), messages=scrub(messages), tools=tools,
+            )
+            if result.choices:
+                return result.choices[0].message.model_dump(
+                    include={"content", "tool_calls"}, exclude_none=True,
+                )
+        except OpenAIError:
+            pass
+        raise ValueError("Tool-calling provider unavailable")
+
     async def complete(self, system: str, request: str, schema: dict) -> str:
         messages = [
             {"role": "system", "content": self._redact(system)},

@@ -1,0 +1,234 @@
+import re
+from dataclasses import replace
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from master_kassa.db.models import Approval, Asset, Business, Client, PaymentOp, WorkOrder, now
+from master_kassa.db.repositories import approval_for_event, locked_order, notify
+from master_kassa.domain.states import ConsentType, Purpose
+from master_kassa.llm.claim_tools import ClaimTools
+from master_kassa.llm.investigation import REFUNDS, InvestigationUnavailable
+from master_kassa.rules.consent import from_action
+from master_kassa.rules.errors import GuardViolation
+from master_kassa.rules.guard import RulesGuard
+from master_kassa.services.orders import FlowError
+
+CLAIM = "client_claim"
+ORDER_REFERENCE = re.compile(r"(?:\bзаказ(?:а|у|ом|е)?\s+|[#№]\s*)[#№]?\s*(\d{1,10})\b", re.I)
+DECISIONS = {
+    "refund_full": "Полный возврат платежа",
+    "refund_partial": "Частичный возврат",
+    "redo_without_refund": "Переделать работу без возврата",
+    "reject": "Отказать по претензии",
+    "review": "Нужна ручная проверка",
+}
+
+
+class Claims:
+    def __init__(self, orders, refunds, investigator):
+        self.orders, self.refunds, self.investigator = orders, refunds, investigator
+        self.sessions, self.catalog = orders.sessions, orders.catalog
+
+    async def choices(self, actor, complaint):
+        async with self.sessions() as session:
+            rows = list((await session.execute(select(WorkOrder.id, Asset.description).join(
+                Client, Client.id == WorkOrder.client_id,
+            ).join(Asset, Asset.id == WorkOrder.asset_id).where(
+                WorkOrder.business_id == self.orders.business_id, Client.tg_id == actor,
+            ).order_by(WorkOrder.id.desc()))).tuples())
+        refs = {int(match) for match in ORDER_REFERENCE.findall(complaint)}
+        if refs and not (rows := [row for row in rows if row[0] in refs]):
+            raise FlowError("Заказ с таким номером не найден среди ваших заказов.")
+        return rows
+
+    async def _by_message(self, session, action, order_id):
+        claim = await session.scalar(select(Approval).join(WorkOrder).where(
+            WorkOrder.business_id == self.orders.business_id, Approval.type == CLAIM,
+            Approval.actor_tg_id == action.actor, Approval.event_key == action.event_key,
+        ))
+        if claim and claim.work_order_id != order_id:
+            raise FlowError(f"Эта претензия уже оформлена по заказу №{claim.work_order_id}.")
+        return claim
+
+    async def submit(self, order_id, action):
+        complaint = action.text.strip()
+        if not 1 <= len(complaint) <= 4000:
+            raise FlowError("Опишите проблему сообщением до 4000 символов.")
+        action = replace(action, text=complaint)
+        async with self.sessions() as session:
+            await self.orders.client_order(session, order_id, action.actor)
+            existing = await self._by_message(session, action, order_id)
+            if existing:
+                return existing.id
+            business = await session.get(Business, self.orders.business_id)
+            if not business.owner_tg_ids:
+                raise FlowError("Приём претензий пока недоступен. Обратитесь в сервис.")
+        tools = ClaimTools(self.refunds.guard, self.orders.business_id, order_id, self.catalog, now())
+        try:
+            proposal = await self.investigator.run(complaint, tools)
+        except InvestigationUnavailable:
+            proposal = None
+
+        details = {"state": "review", "version": 1, "decision": "review",
+                   "owner_text": "Данных для предложения недостаточно. Проверьте обращение вручную."}
+        if proposal:
+            details.update(proposal.model_dump())
+            details.update(state="proposed", warranty=self._rule(proposal.warranty_category))
+            if proposal.decision in REFUNDS:
+                payment = tools.payments[proposal.payment_ref]
+                indexes = sorted(proposal.line_indexes or range(len(payment.receipt["items"])))
+                details.update(line_indexes=indexes, line_categories=tools.categories[payment.id])
+                async with self.sessions.begin() as session:
+                    order = await session.get(WorkOrder, order_id)
+                    try:
+                        amount, receipt = await self.refunds.preview(session, order, payment, indexes)
+                    except GuardViolation as exc:
+                        details.update(state="review", owner_text=str(exc))
+                    else:
+                        details.update(self._refund_details(amount, receipt))
+        async with self.sessions.begin() as session:
+            # One Telegram message can open only one claim, even with concurrent order selections.
+            business = await session.get(Business, self.orders.business_id, with_for_update=True)
+            order, _ = await self.orders.client_order(session, order_id, action.actor)
+            existing = await self._by_message(session, action, order_id)
+            if existing:
+                return existing.id
+            claim = from_action(order, action, CLAIM, Purpose.REFUND, None)
+            claim.details = details
+            session.add(claim)
+            await session.flush()
+            RulesGuard._audit(session, "claim_investigation", order.id, details["state"] == "proposed",
+                              details["decision"] if details["state"] == "proposed" else "manual_review")
+            await self._owner_cards(session, order, business, claim)
+            return claim.id
+
+    def _rule(self, category):
+        rule = self.catalog.warranty.get(category)
+        return {"category": category, **rule.model_dump()} if rule else None
+
+    def _refund_details(self, amount, receipt):
+        return {
+            "amount": str(amount),
+            "exceeds_threshold": amount > self.catalog.business.owner_refund_threshold,
+            "lines": [item["description"] for item in receipt["items"]],
+        }
+
+    @staticmethod
+    async def _owner_cards(session, order, business, claim):
+        for owner in set(business.owner_tg_ids):
+            await notify(session, order, owner, "claim_proposal",
+                         f"{claim.id}:{claim.details['version']}:{owner}", claim_id=claim.id,
+                         complaint=claim.raw_text[:700], **claim.details)
+
+    async def _owner_claim(self, session, claim_id, actor, version):
+        claim = await session.get(Approval, claim_id)
+        if claim is None or claim.type != CLAIM:
+            raise FlowError("Претензия не найдена.")
+        order = await locked_order(session, claim.work_order_id)
+        if order.business_id != self.orders.business_id:
+            raise FlowError("Претензия не найдена.")
+        business = await session.get(Business, order.business_id)
+        if actor not in business.owner_tg_ids:
+            raise FlowError("Решение по претензии доступно владельцу.")
+        await session.refresh(claim)
+        if claim.details["version"] != version:
+            raise FlowError("Предложение уже изменилось. Откройте свежую карточку.")
+        return claim, order, business
+
+    @staticmethod
+    def _open(claim):
+        if claim.details["state"] not in {"proposed", "review"}:
+            raise FlowError("По претензии уже принято решение.")
+
+    async def _payment(self, session, claim, order):
+        ref = claim.details.get("payment_ref")
+        payment = await session.get(PaymentOp, ref) if ref is not None else None
+        if payment is None or payment.work_order_id != order.id:
+            raise FlowError("У предложения нет платёжных позиций для изменения.")
+        return payment
+
+    async def editable(self, claim_id, actor, version):
+        async with self.sessions() as session:
+            claim, order, _ = await self._owner_claim(session, claim_id, actor, version)
+            self._open(claim)
+            payment = await self._payment(session, claim, order)
+            return payment.receipt["items"], claim.details["line_indexes"]
+
+    async def change(self, claim_id, version, action, indexes):
+        denial = None
+        async with self.sessions.begin() as session:
+            claim, order, business = await self._owner_claim(session, claim_id, action.actor, version)
+            self._open(claim)
+            payment = await self._payment(session, claim, order)
+            indexes = sorted(indexes)
+            try:
+                amount, receipt = await self.refunds.preview(session, order, payment, indexes)
+            except GuardViolation as exc:
+                denial = exc
+            else:
+                details = claim.details
+                category_map = details["line_categories"]
+                categories = [category_map.get(str(index)) for index in indexes]
+                category = details["warranty_category"]
+                if category not in categories:
+                    category = next((value for value in categories if value), None)
+                if category is None:
+                    raise FlowError("Для выбранных позиций не найдено правило гарантии.")
+                decision = "refund_full" if len(indexes) == len(payment.receipt["items"]) else "refund_partial"
+                claim.details = {
+                    **details, **self._refund_details(amount, receipt), "version": version + 1,
+                    "state": "proposed", "decision": decision, "line_indexes": indexes,
+                    "owner_text": "Состав возврата изменён владельцем.", "warranty_category": category,
+                    "warranty": self._rule(category),
+                    "client_text": "По претензии согласован возврат за выбранные позиции.",
+                    "edited_by": action.actor, "edit_message_id": action.message_id,
+                }
+                RulesGuard._audit(session, "claim_change", order.id, True, decision)
+                await self._owner_cards(session, order, business, claim)
+        if denial:
+            raise denial
+
+    async def approve(self, claim_id, version, action):
+        async with self.sessions.begin() as session:
+            claim, order, _ = await self._owner_claim(session, claim_id, action.actor, version)
+            details = claim.details
+            if details["state"] not in {"proposed", "approved"}:
+                raise FlowError("Это предложение недоступно для подтверждения.")
+            if details["decision"] not in REFUNDS:
+                if details["state"] == "proposed":
+                    await self._close(session, claim, order, action, accepted=True)
+                return None
+
+            payment = await self._payment(session, claim, order)
+            event_key = f"claim:{claim.id}"
+            approval = await approval_for_event(session, order.id, ConsentType.OWNER_REFUND, event_key)
+            if approval is None:
+                approval = from_action(order, replace(action, event_key=event_key), ConsentType.OWNER_REFUND,
+                                       Purpose.REFUND, Decimal(details["amount"]), claim_id=claim.id,
+                                       version=version, payment_op_id=payment.id, line_indexes=details["line_indexes"],
+                                       description=f"Возврат по претензии №{claim.id}, заказ №{order.id}")
+                session.add(approval)
+                claim.details = {**details, "state": "approved"}
+                RulesGuard._audit(session, "claim_approve", order.id, True, details["decision"])
+        # Consent is durable before RulesGuard can reserve or send a refund.
+        return await self.refunds.issue(order.id, approval, payment)
+
+    async def reject(self, claim_id, version, action):
+        async with self.sessions.begin() as session:
+            claim, order, _ = await self._owner_claim(session, claim_id, action.actor, version)
+            self._open(claim)
+            await self._close(session, claim, order, action, accepted=False)
+
+    @staticmethod
+    async def _close(session, claim, order, action, *, accepted):
+        details = claim.details
+        claim.details = {**details, "state": "approved" if accepted else "rejected",
+                         "decided_by": action.actor, "decision_message_id": action.message_id}
+        RulesGuard._audit(session, "claim_approve" if accepted else "claim_reject", order.id, True,
+                          details["decision"] if accepted else "owner_rejected_proposal")
+        message = details["client_text"] if accepted else (
+            "Владелец отклонил предложенное решение. Свяжитесь с сервисом, чтобы уточнить дальнейшие действия."
+        )
+        await notify(session, order, claim.actor_tg_id, "claim_resolution", str(claim.id),
+                     claim_id=claim.id, message=message)

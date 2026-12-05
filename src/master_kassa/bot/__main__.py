@@ -10,17 +10,20 @@ from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
 from master_kassa.db.session import connect
 from master_kassa.llm.client import ChatCompletions
+from master_kassa.llm.investigation import Investigation
 from master_kassa.llm.parser import EstimateParseError, EstimateParser
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.services.billing import Billing
+from master_kassa.services.claims import Claims
 from master_kassa.services.orders import FlowError, Orders, bootstrap
+from master_kassa.services.refunds import Refunds
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
 from master_kassa.workers.poller import Poller
 
-from . import client, master, owner
+from . import claims, client, master, owner
 from .notifications import Delivery
 
 logger = logging.getLogger(__name__)
@@ -32,6 +35,7 @@ class Runtime:
     billing: Billing
     stt: SpeechToText
     fake: FakeYooKassaMCP | None
+    claims: Claims | None = None
 
 
 async def errors(event: ErrorEvent):
@@ -97,11 +101,12 @@ async def main():
         business = await bootstrap(sessions, settings, catalog)
         orders = Orders(sessions, business.id, catalog, EstimateParser(chat))
         runtime = Runtime(orders, Billing(orders, guard), stt, fake)
+        runtime.claims = Claims(orders, Refunds(guard), Investigation(chat))
         dp = Dispatcher(runtime=runtime)
         dp.message.filter(F.chat.type == "private", F.from_user)
         dp.callback_query.filter(F.message.chat.type == "private")
         dp.errors.register(errors)
-        dp.include_routers(client.router, master.router, owner.router)
+        dp.include_routers(client.router, master.router, owner.router, claims.router)
         poller = Poller(sessions, guard, business.id, interval=settings.poll_seconds,
                         reminder_hours=settings.reminder_hours)
         tasks = [asyncio.create_task(poller.run()),

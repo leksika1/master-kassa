@@ -86,8 +86,8 @@ class RulesGuard:
     async def get_refund(self, refund_id: str, *, order_id: int | None = None) -> MoneyResult:
         return await self._read("get_refund", {"id": refund_id}, order_id)
 
-    async def get_refunds_list(self, **filters: Unpack[RefundFilters]) -> Page:
-        return await self._read("get_refunds_list", filters, None)
+    async def get_refunds_list(self, *, order_id: int | None = None, **filters: Unpack[RefundFilters]) -> Page:
+        return await self._read("get_refunds_list", filters, order_id)
 
     async def get_receipts(self, *, order_id: int | None = None, **filters: Unpack[ReceiptFilters]) -> Page:
         return await self._read("get_receipts", filters, order_id)
@@ -357,6 +357,18 @@ class RulesGuard:
             }
         ):
             raise GuardViolation("receipt")
+        await self.check_refund_balance(session, order, payment, command.amount)
+        description = approval.details.get("description", "Возврат по заказу")
+        return RefundOp(
+            work_order_id=order.id, purpose=Purpose.REFUND, payment_op_id=payment.id,
+            approval_id=approval.id, amount=command.amount, receipt=command.receipt, idempotency_key=str(uuid4()),
+        ), {"payment_id": payment.payment_id, "amount": amount_json(command.amount),
+            "receipt": command.receipt, "description": description[:250]}
+
+    async def check_refund_balance(self, session, order, payment, amount: Decimal) -> None:
+        if (payment is None or payment.work_order_id != order.id
+                or payment.status != OperationStatus.SUCCEEDED or not payment.payment_id):
+            raise GuardViolation("refund_payment")
         external = await self._external_refunds(session, order, payment)
         local = await session.scalars(select(RefundOp).where(
             RefundOp.payment_op_id == payment.id, RefundOp.status.in_(NON_CANCELED),
@@ -364,14 +376,8 @@ class RulesGuard:
         committed = sum(external.values(), Decimal("0.00")) + sum(
             row.amount for row in local if row.refund_id not in external
         )
-        if committed + command.amount > payment.amount:
+        if committed + amount > payment.amount:
             raise GuardViolation("refund_balance")
-        description = approval.details.get("description", "Возврат по заказу")
-        return RefundOp(
-            work_order_id=order.id, purpose=Purpose.REFUND, payment_op_id=payment.id,
-            approval_id=approval.id, amount=command.amount, receipt=command.receipt, idempotency_key=str(uuid4()),
-        ), {"payment_id": payment.payment_id, "amount": amount_json(command.amount),
-            "receipt": command.receipt, "description": description[:250]}
 
     async def _external_refunds(self, session, order, payment):
         refunds: dict[str, Decimal] = {}

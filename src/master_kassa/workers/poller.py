@@ -6,7 +6,7 @@ from decimal import DecimalException
 
 from sqlalchemy import or_, select
 
-from master_kassa.db.models import Client, PaymentOp, RefundOp, SavedPaymentMethod, WorkOrder, now, utc
+from master_kassa.db.models import Approval, Business, Client, PaymentOp, RefundOp, SavedPaymentMethod, WorkOrder, now, utc
 from master_kassa.db.repositories import locked_order, notify
 from master_kassa.domain.money import parse_amount
 from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
@@ -16,6 +16,7 @@ from master_kassa.services.billing import card_key, schedule_link
 
 logger = logging.getLogger(__name__)
 TERMINAL_RECEIPTS = ("succeeded", "canceled")
+REFUND_NO_RECEIPT = "not_applicable"
 
 
 class Poller:
@@ -52,8 +53,14 @@ class Poller:
                 WorkOrder, WorkOrder.id == RefundOp.work_order_id
             ).where(
                 WorkOrder.business_id == self.business_id,
-                RefundOp.status.in_((OperationStatus.PENDING, OperationStatus.SUCCEEDED)),
-                or_(RefundOp.receipt_status.is_(None), RefundOp.receipt_status.not_in(TERMINAL_RECEIPTS)),
+                RefundOp.refund_id.is_not(None),
+                or_(
+                    RefundOp.status == OperationStatus.PENDING,
+                    (RefundOp.status == OperationStatus.SUCCEEDED) & or_(
+                        RefundOp.receipt_status.is_(None), RefundOp.receipt_status.not_in(TERMINAL_RECEIPTS),
+                    ),
+                    (RefundOp.status == OperationStatus.CANCELED) & RefundOp.receipt_status.is_(None),
+                ),
             ).order_by(RefundOp.id)))
         for model, operations, handler in ((PaymentOp, payments, self._payment), (RefundOp, refunds, self._refund)):
             for operation in operations:
@@ -229,14 +236,43 @@ class Poller:
     async def _refund(self, observed):
         result = await self.guard.get_refund(observed.refund_id, order_id=observed.work_order_id)
         status = self._verify(result, observed.refund_id, observed.amount)
-        receipt = (await self._receipt(observed.work_order_id, refund_id=observed.refund_id)
-                   if status == OperationStatus.SUCCEEDED else None)
+        if status not in {OperationStatus.PENDING, OperationStatus.SUCCEEDED, OperationStatus.CANCELED}:
+            raise MCPError("Unexpected refund status")
+        try:
+            receipt = await self._receipt(observed.work_order_id, refund_id=observed.refund_id)
+        except (MCPError, KeyError, TypeError, ValueError):
+            receipt = None
+            logger.warning("refund_receipt_unavailable operation_id=%s", observed.id)
         async with self.sessions.begin() as session:
-            await locked_order(session, observed.work_order_id)
+            order = await locked_order(session, observed.work_order_id)
             operation = await session.get(RefundOp, observed.id)
-            if operation.receipt_status not in TERMINAL_RECEIPTS and (
-                operation.status != OperationStatus.SUCCEEDED or status == OperationStatus.SUCCEEDED
-            ):
-                operation.status = status
-                if receipt:
-                    operation.receipt_status = receipt["status"]
+            payment = await session.get(PaymentOp, operation.payment_op_id)
+            if result.get("payment_id") != payment.payment_id:
+                raise MCPError("Unexpected refund payment")
+            if operation.status in {OperationStatus.SUCCEEDED, OperationStatus.CANCELED} and operation.status != status:
+                return
+            operation.status = status
+            operation.result = {**(operation.result or {}), "status": status}
+            if status == OperationStatus.PENDING:
+                return
+            if status == OperationStatus.CANCELED:
+                operation.receipt_status = REFUND_NO_RECEIPT
+            elif receipt and operation.receipt_status not in TERMINAL_RECEIPTS:
+                operation.receipt_status = receipt["status"]
+            await self._refund_notices(session, order, operation, status, receipt)
+
+    @staticmethod
+    async def _refund_notices(session, order, operation, status, receipt):
+        approval = await session.get(Approval, operation.approval_id)
+        business = await session.get(Business, order.business_id)
+        client = await session.get(Client, order.client_id)
+        claim_id = approval.details.get("claim_id")
+        claim = await session.get(Approval, claim_id) if claim_id is not None else None
+        recipients = set(business.owner_tg_ids)
+        client_recipient = claim.actor_tg_id if claim else client.tg_id
+        recipients.add(client_recipient)
+        for recipient in recipients:
+            await notify(session, order, recipient, "refund_status", f"{operation.id}:{status}:{recipient}",
+                         claim_id=claim_id, amount=str(operation.amount), status=status,
+                         fiscal=receipt.get("fiscal_document_number") if receipt else None,
+                         message=claim.details.get("client_text") if claim and recipient == client_recipient else None)
