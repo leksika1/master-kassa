@@ -1,0 +1,144 @@
+business:
+  name: "Мастер-Касса Ремонт техники"
+  niche: "Ремонт техники"
+  tax_system_code: 2
+  default_limit: "3000.00"
+  owner_refund_threshold: "5000.00"
+items:
+  - code: DIAG
+    name: "Диагностика устройства"
+    synonyms: ["найти неисправность", "диагностика телефона"]
+    unit: "услуга"
+    price: "1200.00"
+    vat_code: 1
+    payment_subject: service
+    category: diagnostic
+    diagnostics: true
+  - code: DISPLAY
+    name: "Замена дисплейного модуля"
+    synonyms: ["экран работа", "поменять дисплей", "замена экрана"]
+    unit: "услуга"
+    price: "2600.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: DISPLAY_PART
+    name: "Дисплейный модуль базовой модели"
+    synonyms: ["дисплей модуль", "экран деталь"]
+    unit: "шт"
+    price: "6200.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: BATTERY
+    name: "Замена аккумулятора"
+    synonyms: ["поменять батарею", "замена батарейки"]
+    unit: "услуга"
+    price: "1700.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: BATTERY_PART
+    name: "Аккумулятор для смартфона"
+    synonyms: ["акб телефона", "батарея деталь"]
+    unit: "шт"
+    price: "2600.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: CLEAN
+    name: "Очистка устройства от загрязнений"
+    synonyms: ["почистить телефон", "продувка"]
+    unit: "услуга"
+    price: "1100.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: PORT
+    name: "Замена разъёма зарядки"
+    synonyms: ["гнездо зарядки", "не заряжается разъём", "замена usb"]
+    unit: "услуга"
+    price: "2800.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: PORT_PART
+    name: "Разъём USB-C"
+    synonyms: ["разъем деталь", "порт тайп си"]
+    unit: "шт"
+    price: "800.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: SPEAKER
+    name: "Замена динамика смартфона"
+    synonyms: ["поменять динамик", "хрипит динамик"]
+    unit: "услуга"
+    price: "1700.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: CAMERA
+    name: "Замена камеры смартфона"
+    synonyms: ["камера работа", "поменять камеру"]
+    unit: "услуга"
+    price: "1900.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: BACK_COVER
+    name: "Замена задней крышки"
+    synonyms: ["заднее стекло", "поменять крышку"]
+    unit: "услуга"
+    price: "2300.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: LIQUID_CLEAN
+    name: "Очистка после попадания жидкости"
+    synonyms: ["чистка после воды", "залитик"]
+    unit: "услуга"
+    price: "3200.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: LAPTOP_CLEAN
+    name: "Чистка ноутбука и замена термопасты"
+    synonyms: ["ноут греется", "термопаста ноутбук"]
+    unit: "услуга"
+    price: "3400.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: SSD_WORK
+    name: "Установка SSD в ноутбук"
+    synonyms: ["поставить ссд", "замена накопителя"]
+    unit: "услуга"
+    price: "1700.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: BOARD_HOUR
+    name: "Ремонт платы, нормо-час"
+    synonyms: ["пайка час", "работа с платой"]
+    unit: "н/ч"
+    price: "2800.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+warranty:
+  diagnostic:
+    days: 14
+    conditions: "Подтверждена ошибка при диагностике той же неисправности."
+    refund_calculation: whole_item
+  labor:
+    days: 90
+    conditions: "Подтверждён дефект выполненной работы. Новые неисправности проверяются отдельно."
+    refund_calculation: whole_item
+  parts:
+    days: 180
+    conditions: "Подтверждён дефект установленной детали при соблюдении условий эксплуатации."
+    refund_calculation: whole_item
+messages:
+  welcome: "Ваш заказ на ремонт техники открыт."
+  object_prompt: "Укажите модель и кратко опишите неисправность устройства."

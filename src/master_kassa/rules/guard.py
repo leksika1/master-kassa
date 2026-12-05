@@ -1,0 +1,442 @@
+import asyncio
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal, DecimalException
+from typing import Literal, TypedDict, Unpack
+from uuid import uuid4
+
+from sqlalchemy import func, select
+
+from master_kassa.db.models import (
+    Approval, AuditLog, Business, Client, ClientLimit, EstimateLine, PaymentOp,
+    RefundOp, SavedPaymentMethod, WorkOrder, now,
+)
+from master_kassa.db.repositories import contact_of, locked_order, order_lines, snapshot
+from master_kassa.db.session import Sessions
+from master_kassa.domain.estimate import total_amount
+from master_kassa.domain.money import amount_json, parse_amount
+from master_kassa.domain.receipt import cart_for, check_receipt, receipt_for
+from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
+from master_kassa.mcp.types import (
+    DateFilters, MCPError, MCPTransport, MoneyResult, Page, PaymentFilters, ReadTool, RefundFilters,
+    WriteTool,
+)
+
+from .consent import recorded
+from .errors import GuardViolation
+
+NON_CANCELED = (
+    OperationStatus.RESERVED, OperationStatus.UNKNOWN, OperationStatus.PENDING, OperationStatus.SUCCEEDED
+)
+
+
+class ReceiptFilters(DateFilters, total=False):
+    payment_id: str
+    refund_id: str
+    cursor: str
+
+
+@dataclass(frozen=True)
+class Charge:
+    order_id: int
+    purpose: Purpose
+    approval_id: int
+    master_approval_id: int
+    amount: Decimal
+    receipt: dict
+    mode: Literal["link", "card", "invoice"]
+
+
+@dataclass(frozen=True)
+class Refund:
+    order_id: int
+    approval_id: int
+    payment_op_id: int
+    amount: Decimal
+    receipt: dict
+
+
+class RulesGuard:
+    def __init__(self, sessions: Sessions, transport: MCPTransport, return_url: str = "https://t.me/"):
+        self.sessions = sessions
+        self._transport = transport
+        self.return_url = return_url
+
+    @staticmethod
+    def _audit(session, tool, order_id, allowed, reason):
+        session.add(AuditLog(tool=tool, work_order_id=order_id, allowed=allowed, reason=reason))
+
+    async def _read(self, tool: ReadTool, arguments: dict, order_id: int | None, session=None) -> dict:
+        if session is not None:
+            self._audit(session, tool, order_id, True, "read")
+        else:
+            async with self.sessions.begin() as journal:
+                self._audit(journal, tool, order_id, True, "read")
+        return await self._transport.request(tool, arguments)
+
+    async def get_payment(self, payment_id: str, *, order_id: int | None = None) -> MoneyResult:
+        return await self._read("get_payment", {"id": payment_id}, order_id)
+
+    async def get_payments_list(self, **filters: Unpack[PaymentFilters]) -> Page:
+        return await self._read("get_payments_list", filters, None)
+
+    async def get_invoice(self, invoice_id: str, *, order_id: int | None = None) -> MoneyResult:
+        return await self._read("get_invoice", {"id": invoice_id}, order_id)
+
+    async def get_refund(self, refund_id: str, *, order_id: int | None = None) -> MoneyResult:
+        return await self._read("get_refund", {"id": refund_id}, order_id)
+
+    async def get_refunds_list(self, **filters: Unpack[RefundFilters]) -> Page:
+        return await self._read("get_refunds_list", filters, None)
+
+    async def get_receipts(self, *, order_id: int | None = None, **filters: Unpack[ReceiptFilters]) -> Page:
+        return await self._read("get_receipts", filters, order_id)
+
+    async def create_payment(self, charge: Charge) -> MoneyResult:
+        return await self._execute("create_payment", charge)
+
+    async def create_invoice(self, charge: Charge) -> MoneyResult:
+        return await self._execute("create_invoice", charge)
+
+    async def create_refund(self, refund: Refund) -> MoneyResult:
+        return await self._execute("create_refund", refund)
+
+    async def _execute(self, tool: WriteTool, command: Charge | Refund) -> MoneyResult:
+        model = RefundOp if isinstance(command, Refund) else PaymentOp
+        purpose = Purpose.REFUND if isinstance(command, Refund) else command.purpose
+        denial = None
+        arguments = None
+        async with self.sessions.begin() as session:
+            order = await locked_order(session, command.order_id)
+            op = await session.scalar(select(model).where(
+                model.work_order_id == command.order_id, model.purpose == purpose,
+                model.approval_id == command.approval_id,
+            ))
+            try:
+                if order is None:
+                    raise GuardViolation("order")
+                if isinstance(command, Charge) and (
+                    purpose not in {Purpose.DIAGNOSTICS, Purpose.FINAL, Purpose.EXTRA}
+                    or command.mode not in {"link", "invoice", "card"}
+                    or (tool == "create_invoice") != (command.mode == "invoice")
+                    or (purpose == Purpose.DIAGNOSTICS and command.mode != "link")
+                    or (purpose == Purpose.EXTRA and command.mode == "invoice")
+                ):
+                    raise GuardViolation("mode")
+                self._validate_receipt(command)
+                if op is None:
+                    if isinstance(command, Charge):
+                        op, arguments = await self._reserve_charge(session, order, command)
+                    else:
+                        op, arguments = await self._reserve_refund(session, order, command)
+                    session.add(op)
+                    await session.flush()
+                elif op.amount != command.amount or op.receipt != command.receipt:
+                    raise GuardViolation("amount")
+                elif isinstance(command, Charge) and (
+                    op.mode != command.mode or op.master_approval_id != command.master_approval_id
+                ):
+                    raise GuardViolation("mode")
+                elif isinstance(command, Refund) and op.payment_op_id != command.payment_op_id:
+                    raise GuardViolation("refund_payment")
+            except GuardViolation as exc:
+                self._audit(session, tool, command.order_id, False, exc.reason)
+                denial = exc
+            else:
+                self._audit(session, tool, command.order_id, True,
+                            "reserved" if arguments is not None else "duplicate")
+        if denial is not None:
+            raise denial
+        if arguments is None:
+            return await self._stored_result(model, op.id, op.result, op.status)
+
+        try:
+            result = await self._transport.request(tool, arguments)
+            result = self._result(tool, result, op.amount, op.mode if isinstance(op, PaymentOp) else None)
+            if isinstance(op, RefundOp) and result.get("payment_id") != arguments["payment_id"]:
+                raise MCPError("Unexpected refund payment")
+        except MCPError:
+            async with self.sessions.begin() as session:
+                current = await session.get(model, op.id, with_for_update=True)
+                current.status = OperationStatus.UNKNOWN
+                self._audit(session, tool, command.order_id, False, "provider_unknown")
+            raise GuardViolation("unknown") from None
+
+        async with self.sessions.begin() as session:
+            current = await session.get(model, op.id, with_for_update=True)
+            current.result = result
+            if isinstance(current, RefundOp):
+                current.refund_id = result["id"]
+                current.status = self.status_of(result)
+            elif tool == "create_invoice":
+                current.invoice_id = result["id"]
+                current.status = OperationStatus.PENDING
+            else:
+                current.payment_id = result["id"]
+                current.status = OperationStatus.PENDING
+        return result
+
+    async def _stored_result(self, model, op_id, result, status) -> MoneyResult:
+        for _ in range(20):
+            if result is not None:
+                return result
+            if status == OperationStatus.UNKNOWN:
+                raise GuardViolation("unknown")
+            await asyncio.sleep(0.05)
+            async with self.sessions() as session:
+                operation = await session.get(model, op_id)
+                result, status = operation.result, operation.status
+        raise GuardViolation("in_flight")
+
+    @staticmethod
+    def _validate_receipt(command) -> None:
+        try:
+            parse_amount(amount_json(command.amount))
+            if not isinstance(command.amount, Decimal) or command.amount != command.amount.quantize(Decimal(".01")):
+                raise ValueError("Invalid amount")
+        except (ValueError, TypeError, DecimalException):
+            raise GuardViolation("amount") from None
+        try:
+            check_receipt(command.receipt, command.amount)
+        except (ValueError, DecimalException):
+            raise GuardViolation("receipt") from None
+
+    async def _reserve_charge(self, session, order, command):
+        if order.status == OrderStatus.CLOSED:
+            raise GuardViolation("order")
+        business = await session.get(Business, order.business_id)
+        client = await session.get(Client, order.client_id)
+        master = await session.get(Approval, command.master_approval_id)
+        consent = await session.get(Approval, command.approval_id)
+        at = now()
+        if not (
+            recorded(master, order, at) and master.type == ConsentType.MASTER_ESTIMATE
+            and master.purpose == command.purpose
+            and master.actor_tg_id == order.master_tg_id
+            and master.actor_tg_id in business.master_tg_ids
+        ):
+            raise GuardViolation("master")
+        if master.amount != command.amount:
+            raise GuardViolation("amount")
+        await self._completed_receipt(session, order, client, command, master)
+        if not recorded(consent, order, at) or consent.actor_tg_id != client.tg_id:
+            raise GuardViolation("client")
+
+        limit_consent_id = None
+        if command.purpose == Purpose.EXTRA and consent.type == ConsentType.CLIENT_LIMIT:
+            limit_consent_id = await self._check_limit(session, order, command, consent)
+        elif (
+            consent.type != (ConsentType.CLIENT_EXTRA if command.purpose == Purpose.EXTRA
+                             else ConsentType.CLIENT_PAYMENT)
+            or consent.purpose != command.purpose
+            or consent.details.get("mode") != command.mode
+        ):
+            raise GuardViolation("client")
+        elif not (
+            command.mode == "invoice" and command.purpose == Purpose.FINAL
+            and consent.details.get("standing") is True and consent.amount is None
+        ) and (
+            consent.amount != command.amount
+            or (command.purpose != Purpose.DIAGNOSTICS
+                and consent.details.get("master_approval_id") != master.id)
+        ):
+            raise GuardViolation("client")
+
+        active = select(PaymentOp.id).where(
+            PaymentOp.work_order_id == order.id, PaymentOp.purpose == command.purpose,
+            PaymentOp.status.in_(NON_CANCELED),
+        )
+        if command.purpose == Purpose.EXTRA:
+            active = active.where(PaymentOp.master_approval_id == master.id)
+        if await session.scalar(active.limit(1)) is not None:
+            raise GuardViolation("active")
+
+        key = str(uuid4())
+        arguments = {
+            "amount": amount_json(command.amount), "receipt": command.receipt,
+            "description": f"Заказ №{order.id} · " + {
+                Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы",
+            }[command.purpose],
+            "metadata": {"operation_key": key, "work_order_id": str(order.id)},
+        }
+        if command.mode == "invoice":
+            arguments.update(cart=cart_for(command.receipt), delivery_method="self", locale="ru_RU",
+                             expires_at=(at + timedelta(days=3)).isoformat(timespec="seconds"))
+        else:
+            arguments["capture"] = True
+            if command.mode == "card":
+                method = await session.scalar(select(SavedPaymentMethod).where(
+                    SavedPaymentMethod.client_id == client.id
+                ))
+                if method is None or method.payment_method_id != consent.details.get("payment_method_id"):
+                    raise GuardViolation("client")
+                arguments["payment_method_id"] = method.payment_method_id
+            else:
+                arguments["confirmation"] = {"type": "redirect", "return_url": self.return_url}
+                if command.purpose == Purpose.DIAGNOSTICS:
+                    arguments["save_payment_method"] = "optional"
+        return PaymentOp(
+            work_order_id=order.id, purpose=command.purpose, approval_id=consent.id,
+            master_approval_id=master.id, amount=command.amount, receipt=command.receipt,
+            limit_consent_id=limit_consent_id, mode=command.mode, idempotency_key=key,
+        ), arguments
+
+    @staticmethod
+    async def _completed_receipt(session, order, client, command, master):
+        if (command.purpose == Purpose.DIAGNOSTICS and order.diagnostics_done_at is None
+                or command.purpose == Purpose.FINAL and (
+                    order.status != OrderStatus.DONE or order.done_at is None
+                )):
+            raise GuardViolation("work")
+        lines = await order_lines(session, order.id, EstimateLine.approval_id == master.id)
+        expected_kind = {Purpose.DIAGNOSTICS: "base", Purpose.FINAL: "base", Purpose.EXTRA: "extra"}
+        if not lines or any(line.status != LineStatus.DONE or line.kind != expected_kind[command.purpose]
+                            for line in lines):
+            raise GuardViolation("work")
+        snapshots = [snapshot(line) for line in lines]
+        if total_amount(snapshots) != command.amount:
+            raise GuardViolation("amount")
+        try:
+            expected = receipt_for(snapshots, contact_of(client), order.tax_system_code)
+        except ValueError:
+            raise GuardViolation("receipt") from None
+        if command.receipt != expected:
+            raise GuardViolation("receipt")
+
+    @staticmethod
+    async def _check_limit(session, order, command, consent):
+        at = now()
+        limit = await session.get(ClientLimit, order.id)
+        if limit is None or command.mode != "card":
+            raise GuardViolation("limit")
+        grant = await session.get(Approval, limit.consent_id)
+        if (
+            not recorded(grant, order, at) or grant.type != ConsentType.CLIENT_LIMIT
+            or grant.purpose != Purpose.EXTRA or consent.purpose != Purpose.EXTRA
+            or grant.actor_tg_id != consent.actor_tg_id or limit.amount != grant.amount
+            or limit.unlimited != (grant.details.get("unlimited") is True)
+            or (consent.id != grant.id and (
+                consent.details.get("limit_consent_id") != grant.id
+                or consent.details.get("master_approval_id") != command.master_approval_id
+                or consent.amount != command.amount
+            ))
+        ):
+            raise GuardViolation("limit")
+        used = await session.scalar(select(func.coalesce(func.sum(PaymentOp.amount), 0)).where(
+            PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA,
+            PaymentOp.limit_consent_id.is_not(None), PaymentOp.status.in_(NON_CANCELED),
+        ))
+        if not limit.unlimited and command.amount > limit.amount - used:
+            raise GuardViolation("limit")
+        return grant.id
+
+    async def _reserve_refund(self, session, order, command):
+        business = await session.get(Business, order.business_id)
+        approval = await session.get(Approval, command.approval_id)
+        if not (
+            recorded(approval, order, now()) and approval.type == ConsentType.OWNER_REFUND
+            and approval.purpose == Purpose.REFUND and approval.actor_tg_id in business.owner_tg_ids
+            and approval.details.get("payment_op_id") == command.payment_op_id
+        ):
+            raise GuardViolation("owner")
+        if approval.amount != command.amount:
+            raise GuardViolation("amount")
+        payment = await session.get(PaymentOp, command.payment_op_id)
+        if (
+            payment is None or payment.work_order_id != order.id
+            or payment.status != OperationStatus.SUCCEEDED or not payment.payment_id
+        ):
+            raise GuardViolation("refund_payment")
+        indexes = approval.details.get("line_indexes")
+        if (
+            not isinstance(indexes, list) or not indexes
+            or any(type(index) is not int or not 0 <= index < len(payment.receipt["items"]) for index in indexes)
+            or len(indexes) != len(set(indexes))
+            or command.receipt != {
+                **payment.receipt, "items": [payment.receipt["items"][index] for index in indexes],
+            }
+        ):
+            raise GuardViolation("receipt")
+        external = await self._external_refunds(session, order, payment)
+        local = await session.scalars(select(RefundOp).where(
+            RefundOp.payment_op_id == payment.id, RefundOp.status.in_(NON_CANCELED),
+        ))
+        committed = sum(external.values(), Decimal("0.00")) + sum(
+            row.amount for row in local if row.refund_id not in external
+        )
+        if committed + command.amount > payment.amount:
+            raise GuardViolation("refund_balance")
+        description = approval.details.get("description", "Возврат по заказу")
+        return RefundOp(
+            work_order_id=order.id, purpose=Purpose.REFUND, payment_op_id=payment.id,
+            approval_id=approval.id, amount=command.amount, receipt=command.receipt, idempotency_key=str(uuid4()),
+        ), {"payment_id": payment.payment_id, "amount": amount_json(command.amount),
+            "receipt": command.receipt, "description": description[:250]}
+
+    async def _external_refunds(self, session, order, payment):
+        refunds: dict[str, Decimal] = {}
+        seen = set()
+        filters = {"payment_id": payment.payment_id, "limit": 100}
+        try:
+            verified = await self._read("get_payment", {"id": payment.payment_id}, order.id, session)
+            if (verified["id"] != payment.payment_id or verified["status"] != "succeeded"
+                    or parse_amount(verified["amount"]) != payment.amount):
+                raise GuardViolation("refund_payment")
+            while True:
+                page = await self._read("get_refunds_list", filters, order.id, session)
+                for row in page["items"]:
+                    if row["payment_id"] != payment.payment_id or not row["id"]:
+                        raise ValueError("Unexpected refund record")
+                    if row["status"] != "canceled":
+                        refunds[row["id"]] = parse_amount(row["amount"])
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    return refunds
+                if cursor in seen:
+                    raise ValueError("Repeated refund cursor")
+                seen.add(cursor)
+                filters["next_cursor"] = cursor
+        except (MCPError, KeyError, ValueError, DecimalException, TypeError):
+            raise GuardViolation("refund_read") from None
+
+    @staticmethod
+    def status_of(result: dict) -> OperationStatus:
+        match result.get("status"):
+            case "succeeded" | "paid":
+                return OperationStatus.SUCCEEDED
+            case "canceled" | "expired":
+                return OperationStatus.CANCELED
+            case "pending" | "waiting_for_capture":
+                return OperationStatus.PENDING
+            case _:
+                raise MCPError("Unknown payment status")
+
+    @classmethod
+    def _result(cls, tool: WriteTool, raw: dict, expected: Decimal, mode: str | None) -> MoneyResult:
+        try:
+            if not isinstance(raw["id"], str) or not 1 <= len(raw["id"]) <= 128:
+                raise ValueError("Invalid ID")
+            if parse_amount(raw["amount"]) != expected:
+                raise ValueError("Invalid provider amount")
+            status = cls.status_of(raw)
+            url = cls.checkout_url(raw)
+            if status == OperationStatus.PENDING and mode in {"invoice", "link"} and not url:
+                raise ValueError("Missing payment URL")
+            result = {"id": raw["id"], "status": raw["status"], "amount": amount_json(expected)}
+            if url:
+                result["url" if tool == "create_invoice" else "confirmation_url"] = url
+            if tool == "create_refund":
+                result["payment_id"] = raw["payment_id"]
+            return result
+        except (KeyError, TypeError, ValueError, DecimalException):
+            raise MCPError("Invalid operation result") from None
+
+    @staticmethod
+    def checkout_url(data: dict) -> str | None:
+        confirmation = data.get("confirmation")
+        url = data.get("url") or data.get("confirmation_url")
+        if not url and isinstance(confirmation, dict):
+            url = confirmation.get("confirmation_url")
+        if isinstance(url, str) and url.startswith("https://") and not any(c.isspace() for c in url):
+            return url
+        return None

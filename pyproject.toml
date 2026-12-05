@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "master-kassa"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.20,<4",
+    "sqlalchemy[asyncio]>=2.0.40,<2.1",
+    "asyncpg>=0.30,<1",
+    "alembic>=1.15,<2",
+    "pydantic-settings>=2.9,<3",
+    "PyYAML>=6,<7",
+    "mcp>=1.18,<2",
+    "openai>=1.75,<3",
+    "httpx>=0.28,<1",
+    "qrcode[pil]>=8,<9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "aiosqlite>=0.21,<1"]
+stt-local = ["faster-whisper>=1.2,<2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

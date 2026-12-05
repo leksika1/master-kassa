@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: master_kassa
+      POSTGRES_DB: master_kassa
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U master_kassa -d master_kassa"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+  migrations:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://master_kassa@postgres:5432/master_kassa}
+    depends_on:
+      postgres:
+        condition: service_healthy
+  bot:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://master_kassa@postgres:5432/master_kassa}
+    volumes:
+      - ./codifiers:/app/codifiers:ro
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+volumes:
+  postgres_data:

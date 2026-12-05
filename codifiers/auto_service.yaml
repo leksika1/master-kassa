@@ -1,0 +1,264 @@
+business:
+  name: "Автосервис Мастер-Касса"
+  niche: "Автосервис"
+  tax_system_code: 2
+  default_limit: "3000.00"
+  owner_refund_threshold: "5000.00"
+items:
+  - code: DIAG
+    name: "Компьютерная диагностика автомобиля"
+    synonyms: ["компьютерная диагностика", "прочитать ошибки"]
+    unit: "услуга"
+    price: "1800.00"
+    vat_code: 1
+    payment_subject: service
+    category: diagnostic
+    diagnostics: true
+  - code: OIL_CHANGE
+    name: "Замена масла в двигателе"
+    synonyms: ["поменять масло", "замена масла"]
+    unit: "услуга"
+    price: "1600.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: OIL_5W30
+    name: "Масло моторное 5W-30"
+    synonyms: ["масло", "пять вэ тридцать", "моторное масло"]
+    unit: "л"
+    price: "1150.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: FILTER_OIL
+    name: "Фильтр масляный"
+    synonyms: ["масляный фильтр", "фильтр масла"]
+    unit: "шт"
+    price: "720.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: FILTER_AIR
+    name: "Фильтр воздушный двигателя"
+    synonyms: ["воздушник", "воздушный фильтр"]
+    unit: "шт"
+    price: "1050.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: FILTER_CABIN
+    name: "Фильтр салона"
+    synonyms: ["салонник", "салонный фильтр"]
+    unit: "шт"
+    price: "1300.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: FILTER_FUEL
+    name: "Фильтр топливный"
+    synonyms: ["топливный фильтр", "фильтр топлива"]
+    unit: "шт"
+    price: "1800.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: PAD_FRONT
+    name: "Комплект тормозных колодок передней оси"
+    synonyms: ["колодки перед", "передние колодки"]
+    unit: "комплект"
+    price: "4600.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: PAD_REAR
+    name: "Комплект тормозных колодок задней оси"
+    synonyms: ["колодки зад", "задние колодки"]
+    unit: "комплект"
+    price: "4200.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: PAD_FRONT_WORK
+    name: "Замена передних тормозных колодок"
+    synonyms: ["передние колодки работа", "поменять передние колодки"]
+    unit: "ось"
+    price: "2000.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: PAD_REAR_WORK
+    name: "Замена задних тормозных колодок"
+    synonyms: ["задние колодки работа", "поменять задние колодки"]
+    unit: "ось"
+    price: "2300.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: DISC_FRONT
+    name: "Тормозной диск передний"
+    synonyms: ["передний тормозной диск", "тормозные диски перед"]
+    unit: "шт"
+    price: "4000.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: DISC_WORK
+    name: "Замена тормозных дисков на одной оси"
+    synonyms: ["поменять тормозные диски", "снять диски"]
+    unit: "ось"
+    price: "3200.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: BRAKE_FLUID
+    name: "Замена тормозной жидкости"
+    synonyms: ["тормозуха", "прокачать тормоза"]
+    unit: "услуга"
+    price: "2500.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: PUMP
+    name: "Насос охлаждающей жидкости"
+    synonyms: ["помпа", "помпа течёт", "водяной насос"]
+    unit: "шт"
+    price: "4900.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: PUMP_WORK
+    name: "Замена насоса охлаждающей жидкости"
+    synonyms: ["сменить помпу", "замена помпы"]
+    unit: "услуга"
+    price: "5600.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: TIMING_KIT
+    name: "Комплект ремня ГРМ с роликами"
+    synonyms: ["комплект грм", "ремень грм и ролики"]
+    unit: "комплект"
+    price: "8500.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: TIMING_WORK
+    name: "Замена ремня ГРМ"
+    synonyms: ["поменять ремень грм", "замена грм"]
+    unit: "услуга"
+    price: "9000.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: ALIGNMENT
+    name: "Проверка и регулировка углов установки колёс"
+    synonyms: ["развал", "сход-развал", "развал-схождение"]
+    unit: "услуга"
+    price: "3900.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: LABOR_HOUR
+    name: "Слесарные работы, нормо-час"
+    synonyms: ["нормо-час", "нормчас", "час слесарных работ"]
+    unit: "н/ч"
+    price: "2400.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: COOLANT
+    name: "Антифриз G12+"
+    synonyms: ["антифриз", "охлаждайка"]
+    unit: "л"
+    price: "700.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: COOLANT_WORK
+    name: "Замена охлаждающей жидкости"
+    synonyms: ["замена антифриза", "слить и залить антифриз"]
+    unit: "услуга"
+    price: "2400.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: PLUG
+    name: "Свеча зажигания"
+    synonyms: ["свечи", "свеча зажигания"]
+    unit: "шт"
+    price: "950.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: PLUG_WORK
+    name: "Замена свечей зажигания"
+    synonyms: ["поменять свечи", "замена свечей"]
+    unit: "услуга"
+    price: "1900.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: LINK
+    name: "Стойка стабилизатора"
+    synonyms: ["косточка", "стойка стаба"]
+    unit: "шт"
+    price: "1600.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: LINK_WORK
+    name: "Замена стойки стабилизатора"
+    synonyms: ["сменить стойку стаба", "замена косточки"]
+    unit: "шт"
+    price: "1300.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: BEARING_WORK
+    name: "Замена ступичного подшипника"
+    synonyms: ["подшипник ступицы работа", "поменять ступичный"]
+    unit: "шт"
+    price: "4100.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: WHEEL_BALANCE
+    name: "Балансировка колеса"
+    synonyms: ["отбалансировать", "балансировка"]
+    unit: "шт"
+    price: "650.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: AC_SERVICE
+    name: "Обслуживание кондиционера"
+    synonyms: ["заправить кондиционер", "заправка кондея"]
+    unit: "услуга"
+    price: "4200.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: BATTERY_TEST
+    name: "Проверка аккумулятора под нагрузкой"
+    synonyms: ["тест акб", "нагрузочная вилка"]
+    unit: "услуга"
+    price: "850.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+warranty:
+  diagnostic:
+    days: 14
+    conditions: "Подтверждена ошибка при диагностике той же неисправности."
+    refund_calculation: whole_item
+  labor:
+    days: 90
+    conditions: "Подтверждён дефект выполненной работы. Новые неисправности проверяются отдельно."
+    refund_calculation: whole_item
+  parts:
+    days: 180
+    conditions: "Подтверждён дефект установленной детали при соблюдении условий эксплуатации."
+    refund_calculation: whole_item
+messages:
+  welcome: "Ваш заказ в автосервисе открыт."
+  object_prompt: "Укажите автомобиль, например Kia Rio, 2019, А123ВС."

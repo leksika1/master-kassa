@@ -1,0 +1,7 @@
+.git
+.env
+.venv
+materials
+**/__pycache__
+.pytest_cache
+*.sqlite3
