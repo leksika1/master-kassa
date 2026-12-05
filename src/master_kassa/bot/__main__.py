@@ -10,13 +10,11 @@ from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
 from master_kassa.db.session import connect
 from master_kassa.llm.client import ChatCompletions
-from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
 from master_kassa.llm.parser import EstimateParseError, EstimateParser
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.services.billing import Billing
-from master_kassa.services.extra_work import ExtraWork
 from master_kassa.services.extra_work_payments import ExtraWorkGuard, ExtraWorkPoller
 from master_kassa.services.orders import FlowError, Orders, bootstrap
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
@@ -98,12 +96,12 @@ async def main():
         business = await bootstrap(sessions, settings, catalog)
         orders = Orders(sessions, business.id, catalog, EstimateParser(chat))
         runtime = Runtime(orders, Billing(orders, guard), stt, fake)
-        extra = ExtraWork(runtime.billing, ReplyClassifier(chat), ExplanationWriter(chat))
-        dp = Dispatcher(runtime=runtime, extra=extra)
+        dp = Dispatcher(runtime=runtime)
         dp.message.filter(F.chat.type == "private", F.from_user)
         dp.callback_query.filter(F.message.chat.type == "private")
         dp.errors.register(errors)
-        dp.include_routers(client.router, master.router, owner.router, extra_work.router)
+        dp.include_routers(client.router, master.router, owner.router)
+        extra = extra_work.register_extra_work(dp, runtime.billing, chat)
         poller = ExtraWorkPoller(extra, business.id, interval=settings.poll_seconds,
                                  reminder_hours=settings.reminder_hours)
         tasks = [asyncio.create_task(poller.run()),

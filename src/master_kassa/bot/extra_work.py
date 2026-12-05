@@ -9,7 +9,8 @@ from aiogram.types import CallbackQuery, ForceReply, Message
 
 from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.states import OrderStatus
-from master_kassa.services.extra_work import NOTICE, items_text
+from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
+from master_kassa.services.extra_work import ExtraWork, NOTICE, items_text
 from master_kassa.services.orders import FlowError
 
 from .common import action_of, message_action, send_long
@@ -18,6 +19,13 @@ from .notifications import render
 from .texts import money
 
 router = Router(name="extra_work")
+
+
+def register_extra_work(dispatcher, billing, chat):
+    extra = ExtraWork(billing, ReplyClassifier(chat), ExplanationWriter(chat))
+    dispatcher["extra"] = extra
+    dispatcher.include_router(router)
+    return extra
 
 
 class ExtraInput(StatesGroup):
@@ -147,18 +155,22 @@ REPLIES = {
 }
 
 
-@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
-async def client_text(message: Message, state: FSMContext, extra):
+async def client_reply_target(message: Message, state: FSMContext, extra):
     actor = message.from_user.id
-    replied_to = message.reply_to_message.message_id if message.reply_to_message else None
+    replied_to = message.reply_to_message.message_id
     explicit = (await state.get_data()).get("extra_reply")
     if explicit and replied_to == explicit["message_id"]:
         target = explicit["order"], explicit["draft"], explicit["version"]
     else:
         target = await extra.find_reply(actor, reply_to=replied_to)
-    if target is None:
-        return
-    result = await extra.reply(*target, message_action(message, message.text))
+    return {"extra_target": target} if target else False
+
+
+@router.message(StateFilter(None), F.reply_to_message, F.text, ~F.text.startswith("/"), client_reply_target)
+async def client_text(message: Message, extra, extra_target):
+    result = await extra.reply(
+        *extra_target, message_action(message, message.text), reply_to=message.reply_to_message.message_id,
+    )
     if result in REPLIES:
         await message.answer(REPLIES[result])
 

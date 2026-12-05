@@ -4,9 +4,10 @@ from sqlalchemy import select
 
 from master_kassa.bot.texts import money
 from master_kassa.db.models import Approval, Client, PaymentOp, WorkOrder
-from master_kassa.db.repositories import locked_order, notify, snapshot
-from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
+from master_kassa.db.repositories import approval_for_event, locked_order, notify, snapshot
+from master_kassa.domain.states import ConsentType, OperationStatus, OrderStatus, Purpose
 from master_kassa.rules.errors import GuardViolation
+from master_kassa.rules.extra_limit import RESERVATION_PREFIX
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.workers.poller import Poller
 
@@ -21,6 +22,13 @@ class ExtraWorkGuard(RulesGuard):
         operation, arguments = await super()._reserve_charge(session, order, command)
         if command.purpose == Purpose.EXTRA and command.mode == "link":
             arguments["save_payment_method"] = "optional"
+            master = await session.get(Approval, command.master_approval_id)
+            reservation = await approval_for_event(
+                session, order.id, ConsentType.CLIENT_LIMIT, f"{RESERVATION_PREFIX}{master.details.get('draft_id')}",
+            )
+            if (reservation is not None and reservation.amount == command.amount
+                    and reservation.details.get("master_approval_id") == master.id):
+                operation.limit_consent_id = reservation.details.get("limit_consent_id")
         return operation, arguments
 
 
@@ -31,6 +39,9 @@ class ExtraWorkPoller(Poller):
 
     async def tick(self):
         await super().tick()
+        await self.recover_extra_payments()
+
+    async def recover_extra_payments(self):
         # A recorded completion or fallback can survive a restart before the payment is reserved.
         async with self.sessions() as session:
             drafts = (await session.execute(select(Approval.work_order_id, Approval.id).join(WorkOrder).where(

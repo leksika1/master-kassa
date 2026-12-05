@@ -5,7 +5,7 @@ from decimal import Decimal, DecimalException
 from typing import Literal, TypedDict, Unpack
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from master_kassa.db.models import (
     Approval, AuditLog, Business, Client, ClientLimit, EstimateLine, PaymentOp,
@@ -24,6 +24,7 @@ from master_kassa.mcp.types import (
 
 from .consent import recorded
 from .errors import GuardViolation
+from .extra_limit import limit_used
 
 NON_CANCELED = (
     OperationStatus.RESERVED, OperationStatus.UNKNOWN, OperationStatus.PENDING, OperationStatus.SUCCEEDED
@@ -315,17 +316,13 @@ class RulesGuard:
             or grant.purpose != Purpose.EXTRA or consent.purpose != Purpose.EXTRA
             or grant.actor_tg_id != consent.actor_tg_id or limit.amount != grant.amount
             or limit.unlimited != (grant.details.get("unlimited") is True)
-            or (consent.id != grant.id and (
-                consent.details.get("limit_consent_id") != grant.id
-                or consent.details.get("master_approval_id") != command.master_approval_id
-                or consent.amount != command.amount
-            ))
+            or consent.id == grant.id
+            or consent.details.get("limit_consent_id") != grant.id
+            or consent.details.get("master_approval_id") != command.master_approval_id
+            or consent.amount != command.amount
         ):
             raise GuardViolation("limit")
-        used = await session.scalar(select(func.coalesce(func.sum(PaymentOp.amount), 0)).where(
-            PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA,
-            PaymentOp.limit_consent_id.is_not(None), PaymentOp.status.in_(NON_CANCELED),
-        ))
+        used = await limit_used(session, order.id, NON_CANCELED, exclude_master_id=command.master_approval_id)
         if not limit.unlimited and command.amount > limit.amount - used:
             raise GuardViolation("limit")
         return grant.id

@@ -1,7 +1,7 @@
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import BigInteger, func, literal, select
 
 from master_kassa.bot.texts import money, moneyless
 from master_kassa.db.models import (
@@ -15,6 +15,7 @@ from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus,
 from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
 from master_kassa.rules.consent import HumanAction, from_action, recorded
 from master_kassa.rules.errors import GuardViolation
+from master_kassa.rules.extra_limit import RESERVATION_PREFIX, limit_used
 from master_kassa.rules.guard import Charge, NON_CANCELED
 
 from .billing import Billing, card_key, schedule_link
@@ -44,10 +45,7 @@ async def limit_balance(session, order, client) -> LimitBalance:
         return LimitBalance(None, Decimal("0.00"))
     if limit.unlimited:
         return LimitBalance(grant, None)
-    committed = await session.scalar(select(func.coalesce(func.sum(PaymentOp.amount), 0)).where(
-        PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA,
-        PaymentOp.limit_consent_id.is_not(None), PaymentOp.status.in_(NON_CANCELED),
-    ))
+    committed = await limit_used(session, order.id, NON_CANCELED)
     return LimitBalance(grant, max(Decimal("0.00"), limit.amount - committed))
 
 
@@ -182,7 +180,7 @@ class ExtraWork:
             if not draft.details.get("parent") and method and balance.covers(draft.amount):
                 grant = balance.grant
                 approval = from_action(
-                    order, self._source_action(grant, f"extra-limit:{draft.id}"),
+                    order, self._source_action(grant, f"{RESERVATION_PREFIX}{draft.id}"),
                     ConsentType.CLIENT_LIMIT, Purpose.EXTRA, draft.amount,
                     limit_consent_id=grant.id, master_approval_id=master.id,
                     payment_method_id=method.payment_method_id, classification="limit",
@@ -218,15 +216,15 @@ class ExtraWork:
         mode = "card" if method else "link"
         status(draft, "awaiting", offer_version=version, mode=mode,
                card=card_key(method) if method else None, last4=method.last4 if method else None)
-        amount = money(draft.amount)
-        explanation = (generated.replace("{{total}}", amount) if generated else
-                       f"Мастер сообщил: {draft.details['finding'][:700]}. Смета допработ — {amount}.")
+        explanation = f"Мастер сообщил: {draft.details['finding'][:700]}"
+        if generated:
+            explanation += f"\n{generated}"
         target = f"{draft.id}.{version}"
         await tell(session, order, client.tg_id, f"offer:{target}",
                    f"{explanation}\n\n{items_text(snapshot(row) for row in rows)}\n\n"
-                   f"{self._terms(draft)}\nСогласны? Можно ответить своими словами.",
+                   f"{self._terms(draft)}\nСогласны? Ответьте на это сообщение или нажмите кнопку.",
                    buttons=self.offer_buttons(target), offer=target)
-        audit(session, order, "explanation_generated" if generated else "explanation_template")
+        audit(session, order, "explanation_selected" if generated else "explanation_template")
         audit(session, order, f"consent_requested_{mode}")
 
     @staticmethod
@@ -257,37 +255,40 @@ class ExtraWork:
             self._check_offer(await self._get_draft(session, order, draft_id), version)
 
     async def find_reply(self, actor, reply_to=None):
+        if reply_to is None:
+            return None
         async with self.sessions() as session:
-            notices = await session.scalars(select(Notification).join(WorkOrder).where(
+            notice = await session.scalar(select(Notification).join(WorkOrder).where(
                 Notification.recipient == actor, Notification.kind == NOTICE, Notification.delivered_at.is_not(None),
                 WorkOrder.business_id == self.orders.business_id, WorkOrder.status != OrderStatus.CLOSED,
                 Notification.data["offer"].as_string().is_not(None),
-            ).order_by(Notification.id.desc()))
-            matches = set()
-            for notice in notices:
-                target = notice.data.get("offer")
-                if not target or (reply_to is not None and reply_to != notice.data.get("message_id")):
-                    continue
-                draft_id, version = map(int, target.split("."))
-                draft = await session.get(Approval, draft_id)
-                if draft.details["state"] == "awaiting" and draft.details["offer_version"] == version:
-                    matches.add((notice.work_order_id, draft_id, version))
-                elif reply_to is not None:
-                    raise FlowError("Этот запрос уже обработан. Ответьте на актуальную смету.")
-            if len(matches) > 1:
-                raise FlowError("У вас несколько запросов. Ответьте на нужное сообщение или нажмите «Написать ответ».")
-            return next(iter(matches), None)
+                Notification.data["message_id"].as_integer() == reply_to,
+            ).limit(1))
+            if notice is None:
+                return None
+            draft_id, version = map(int, notice.data["offer"].split("."))
+            self._check_offer(await session.get(Approval, draft_id), version)
+            return notice.work_order_id, draft_id, version
 
-    async def reply(self, order_id, draft_id, version, action, *, choice=None):
+    @staticmethod
+    async def _reply_recorded(session, action):
+        return await session.scalar(select(Approval.id).where(
+            Approval.type == ConsentType.CLIENT_EXTRA, Approval.actor_tg_id == action.actor,
+            Approval.event_key == action.event_key,
+        ).limit(1)) is not None
+
+    async def reply(self, order_id, draft_id, version, action, *, choice=None, reply_to=None):
         if choice not in (None, "yes", "no"):
             raise FlowError("Неизвестный ответ.")
+        if choice is None and not reply_to:
+            raise FlowError("Ответьте на сообщение с актуальной сметой.")
         classified = None
         if choice is None:
             async with self.sessions.begin() as session:
                 order, _ = await self.orders.client_order(session, order_id, action.actor)
                 self._open(order)
                 draft = await self._get_draft(session, order, draft_id)
-                if await approval_for_event(session, order_id, ConsentType.CLIENT_EXTRA, action.event_key):
+                if await self._reply_recorded(session, action):
                     return "repeated"
                 self._check_offer(draft, version)
                 lines = {row.id: snapshot(row) for row in await self._rows(session, order, draft)}
@@ -295,10 +296,14 @@ class ExtraWork:
         label = choice or (classified.label if classified else "unclear")
         issue = False
         async with self.sessions.begin() as session:
+            # Private Telegram chats share the actor ID across all the client's orders.
+            # SQLite serializes writes with BEGIN IMMEDIATE. PostgreSQL locks this chat explicitly.
+            if session.get_bind().dialect.name == "postgresql":
+                await session.execute(select(func.pg_advisory_xact_lock(literal(action.actor, type_=BigInteger))))
             order, client = await self.orders.client_order(session, order_id, action.actor)
             self._open(order)
             draft = await self._get_draft(session, order, draft_id)
-            if await approval_for_event(session, order_id, ConsentType.CLIENT_EXTRA, action.event_key):
+            if await self._reply_recorded(session, action):
                 return "repeated"
             self._check_offer(draft, version)
             rows = await self._rows(session, order, draft)
@@ -308,6 +313,7 @@ class ExtraWork:
             evidence = from_action(
                 order, action, ConsentType.CLIENT_EXTRA, Purpose.EXTRA, draft.amount, draft_id=draft.id,
                 master_approval_id=draft.details["master_id"], classification=label, offer_version=version,
+                offer_message_id=action.message_id if choice else reply_to,
             )
             session.add(evidence)
             await session.flush()
@@ -343,7 +349,7 @@ class ExtraWork:
                 target = f"{draft.id}.{version}"
                 await tell(session, order, client.tg_id, f"clarify:{evidence.id}",
                            f"{items_text(snapshot(row) for row in rows)}\n\n{self._terms(draft)}\n"
-                           "Подтвердите или откажитесь. Для изменения сметы напишите, какие позиции оставить.",
+                           "Подтвердите или откажитесь. Чтобы изменить смету, ответьте на это сообщение.",
                            buttons=self.offer_buttons(target), offer=target)
             audit(session, order, f"client_{label}", allowed=label == "yes")
         if issue:

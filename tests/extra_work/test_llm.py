@@ -57,7 +57,7 @@ async def test_invalid_classification_becomes_clarification(llm, lines, response
 
 
 @pytest.mark.parametrize(("response", "valid"), [
-    ({"text": "Нужно устранить утечку. Стоимость {{total}}."}, True),
+    ({"reason": "leak"}, True),
     ({"text": "Проверка 4900. Стоимость {{total}}."}, False),
     ({"text": "Цена 4 900 ₽."}, False),
     ({"text": "Цена {{total}} плюс пять тысяч."}, False),
@@ -65,7 +65,9 @@ async def test_invalid_classification_becomes_clarification(llm, lines, response
     ({"text": "Цена {{total}} и ещё ١٠."}, False),
     ({"text": "Цена {{total}} и {{total}}."}, False),
     ({"text": "Цена {{total}}. https://example.test/"}, False),
-    ({"text": "Цена {{total}}.", "extra": 1}, False),
+    ({"text": "Цена {{total}}, плюс полсотни"}, False),
+    ({"reason": "leak", "text": "плюс полсотни"}, False),
+    ({"reason": "leak, плюс полсотни"}, False),
     ("not-json", False),
     (ValueError("provider down"), False),
 ])
@@ -73,5 +75,7 @@ async def test_explanation_only_uses_computed_number(llm, lines, response, valid
     llm.responses.append(response)
     result = await ExplanationWriter(llm).write("Течь", lines, Decimal("8400.00"), Decimal("1000.00"))
     assert (result is not None) is valid
+    if valid:
+        assert result == "Работы помогут устранить утечку."
     assert llm.requests[0][1]["total_rub"] == "8400.00"
     assert llm.requests[0][1]["remaining_limit_rub"] == "1000.00"

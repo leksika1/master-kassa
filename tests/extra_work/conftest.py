@@ -62,9 +62,9 @@ class Shop:
         await self.orders.begin_work(order.id, MASTER)
         return order
 
-    async def propose(self, order, text="антифриз x 1", *, generated="Нужно устранить утечку. Стоимость {{total}}."):
+    async def propose(self, order, text="антифриз x 1", *, explanation=None):
         draft_id, _, _ = await self.extra.propose(order.id, self.action(text=text))
-        self.llm.responses.append({"text": generated})
+        self.llm.responses.append({"reason": "general"} if explanation is None else explanation)
         outcome = await self.extra.confirm(order.id, draft_id, self.action())
         self.llm.responses.clear()
         return draft_id, outcome
@@ -81,8 +81,8 @@ def catalog():
 
 
 @pytest.fixture
-async def shop(llm, catalog):
-    engine, sessions = connect("sqlite+aiosqlite:///:memory:")
+async def shop(llm, catalog, tmp_path):
+    engine, sessions = connect(f"sqlite+aiosqlite:///{(tmp_path / 'extra.sqlite3').as_posix()}")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     business = await bootstrap(sessions, Settings(master_tg_ids=[MASTER]), catalog)

@@ -2,12 +2,12 @@ from datetime import UTC, datetime
 from itertools import count
 from types import SimpleNamespace
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, Router
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from master_kassa.bot.extra_work import extra_renderer, router
+from master_kassa.bot.extra_work import extra_renderer, register_extra_work
 from master_kassa.bot.notifications import Delivery
 
 
@@ -40,8 +40,16 @@ class TelegramSession(BaseSession):
 async def test_dispatcher_text_to_extra_checkout(shop):
     order = await shop.start("0", card=False)
     telegram = TelegramSession()
-    dp = Dispatcher(runtime=SimpleNamespace(orders=shop.orders), extra=shop.extra)
-    dp.include_router(router)
+    dp = Dispatcher(runtime=SimpleNamespace(orders=shop.orders))
+    register_extra_work(dp, shop.billing, shop.llm)
+    other_router = Router()
+    other_messages = []
+
+    @other_router.message()
+    async def other_text(message: Message):
+        other_messages.append(message.text)
+
+    dp.include_router(other_router)
     event_ids = count(1)
 
     async with Bot("123:local-stub", session=telegram) as bot:
@@ -66,10 +74,15 @@ async def test_dispatcher_text_to_extra_checkout(shop):
 
         await message(11, f"/extra {order.id}")
         await message(11, "антифриз x 1")
-        shop.llm.responses.append({"text": "Нужно долить жидкость. Стоимость {{total}}."})
+        shop.llm.responses.append({"reason": "general"})
         await press(telegram.messages[-1])
         await delivery.tick()
         offer = next(sent for sent in telegram.messages if "Согласны?" in sent.text)
+        await message(22, "Да, давайте!")
+        unrelated = await bot.send_message(22, "Диагностика оплачена.")
+        await message(22, "Вопрос по диагностике", unrelated)
+        assert other_messages == ["Да, давайте!", "Вопрос по диагностике"]
+        assert len(shop.llm.requests) == 1
         shop.llm.responses.append({"label": "yes", "confidence": 0.99, "selection": []})
         await message(22, "Да, давайте!", offer)
         await delivery.tick()

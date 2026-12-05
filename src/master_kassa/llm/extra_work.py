@@ -1,6 +1,5 @@
 import json
 import re
-import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
@@ -22,16 +21,8 @@ YES = re.compile(
 )
 NO = re.compile(r"(?:нет(?:[, ]+спасибо)?|отказываюсь|не делайте|не надо)[.! ]*")
 UNCERTAIN = re.compile(r"\b(?:не сейчас|пока|подумаю|может быть|наверное|позже|потом)\b")
+ACK_ONLY = re.compile(r"(?:ок(?:ей)?|окэй|ok(?:ay)?|хорошо|понял[аи]?|ясно|ладно|принято|угу)[.!?,… 👍]*")
 PRICE_QUESTION = re.compile(r"\b(?:сколько|какая цена|по цене|стоимост\w*|во сколько)\b")
-NUMBER_WORD = re.compile(
-    r"\b(?:нол\w*|нул\w*|один|одна|одно|одну|одн[ои]м|два|две|двух|двум\w*|дво\w*|"
-    r"три|тр[её]х|трем|трём|трем[яи]|трёмя|трет\w*|трое|троих|"
-    r"четыр\w*|пят\w*|шест\w*|сем[ьи]\w*|восем\w*|девят\w*|десят\w*|"
-    r"перв\w*|втор\w*|сорок\w*|сто|сот\w*|двест\w*|тысяч\w*|миллион\w*|"
-    r"полтор\w*|половин\w*|полтысяч\w*|полмиллион\w*|[а-яё]+надцат\w*|[а-яё]+десят\w*|[а-яё]+сот|"
-    r"рубл\w*|копе\w*|руб|процент\w*|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"zero|hundred|thousand|million|[ivxlcdm]+)\b", re.IGNORECASE
-)
 
 
 class Selection(BaseModel):
@@ -66,9 +57,15 @@ REPLY_SCHEMA = {
         }},
     },
 }
+EXPLANATIONS = {
+    "leak": "Работы помогут устранить утечку.",
+    "wear": "Работы нужны, чтобы восстановить работу изношенных деталей.",
+    "malfunction": "Работы помогут устранить обнаруженную неисправность.",
+    "general": "Мастер предлагает эти работы по результатам осмотра.",
+}
 EXPLANATION_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["text"],
-    "properties": {"text": {"type": "string"}},
+    "type": "object", "additionalProperties": False, "required": ["reason"],
+    "properties": {"reason": {"type": "string", "enum": list(EXPLANATIONS)}},
 }
 
 
@@ -99,7 +96,7 @@ class ReplyClassifier:
             result = Classification.model_validate(json.loads(raw, parse_float=Decimal))
         except (ValueError, TypeError, ArithmeticError, TimeoutError):
             return None
-        if result.confidence < CONFIDENCE or UNCERTAIN.search(normalized):
+        if result.confidence < CONFIDENCE or UNCERTAIN.search(normalized) or ACK_ONLY.fullmatch(normalized):
             return None
         if result.label == "yes" and not YES.fullmatch(normalized):
             return None
@@ -130,15 +127,8 @@ class ExplanationWriter:
                 "finding": finding, "lines": line_data(lines),
                 "total_rub": str(total), "remaining_limit_rub": str(remaining) if remaining is not None else None,
             }, ensure_ascii=False), EXPLANATION_SCHEMA))
-            if not isinstance(result, dict) or set(result) != {"text"} or not isinstance(result["text"], str):
+            if not isinstance(result, dict) or set(result) != {"reason"} or not isinstance(result["reason"], str):
                 return None
-            output = result["text"].strip()
-            rest = unicodedata.normalize("NFKC", output.replace("{{total}}", ""))
-            if (not 0 < len(output) <= 900 or output.count("{{total}}") != 1
-                    or NUMBER_WORD.search(rest)
-                    or any(char.isnumeric() or unicodedata.category(char) in {"Sc", "Cf"} for char in rest)
-                    or re.search(r"https?://|www\.|[{}%]", rest, re.IGNORECASE)):
-                return None
-            return output
+            return EXPLANATIONS.get(result["reason"])
         except (ValueError, TypeError, ArithmeticError, TimeoutError):
             return None
