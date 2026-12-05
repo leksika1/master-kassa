@@ -3,9 +3,9 @@ import logging
 from sqlalchemy import select
 
 from master_kassa.bot.texts import money
-from master_kassa.db.models import Approval, Client, PaymentOp, WorkOrder
-from master_kassa.db.repositories import approval_for_event, locked_order, notify, snapshot
-from master_kassa.domain.states import ConsentType, OperationStatus, OrderStatus, Purpose
+from master_kassa.db.models import Approval, PaymentOp, WorkOrder
+from master_kassa.db.repositories import approval_for_event, notify, snapshot
+from master_kassa.domain.states import ConsentType, OrderStatus, Purpose
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.extra_limit import RESERVATION_PREFIX
 from master_kassa.rules.guard import RulesGuard
@@ -37,9 +37,8 @@ class ExtraWorkPoller(Poller):
         super().__init__(extra.sessions, extra.guard, business_id, **kwargs)
         self.extra = extra
 
-    async def tick(self):
-        await super().tick()
-        await self.recover_extra_payments()
+    def _tick_handlers(self):
+        return (*super()._tick_handlers(), ("extra_payments", self.recover_extra_payments))
 
     async def recover_extra_payments(self):
         # A recorded completion or fallback can survive a restart before the payment is reserved.
@@ -79,14 +78,10 @@ class ExtraWorkPoller(Poller):
         await tell(session, order, order.master_tg_id, f"canceled:{operation.id}",
                    f"ЮKassa отменила платёж за допработы на {money(operation.amount)}.")
 
-    async def _apply_payment(self, observed, payment_status, payment_id, payment, receipt):
-        await super()._apply_payment(observed, payment_status, payment_id, payment, receipt)
-        if (observed.purpose == Purpose.EXTRA and observed.mode == "link" and observed.reconciled_at is None
-                and payment_status == OperationStatus.SUCCEEDED and payment):
-            async with self.sessions.begin() as session:
-                order = await locked_order(session, observed.work_order_id)
-                client = await session.get(Client, order.client_id)
-                await self._save_card(session, client, payment)
+    async def _payment_succeeded(self, session, order, client, operation, payment):
+        await super()._payment_succeeded(session, order, client, operation, payment)
+        if operation.purpose == Purpose.EXTRA and operation.mode == "link" and payment:
+            await self._save_card(session, client, payment)
 
     async def _receipt_notices(self, session, order, client, operation, receipt):
         if operation.purpose != Purpose.EXTRA or operation.receipt_status == "succeeded":

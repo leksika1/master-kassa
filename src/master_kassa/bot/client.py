@@ -15,14 +15,10 @@ from .common import action_of, message_action
 from .keyboards import Action, button, keyboard, limit_keyboard
 from .texts import ACCEPT_CHECKOUT, LIMIT_INSTRUCTIONS, START_CONSENT, money
 
-router = Router(name="client")
-
-
 class LimitInput(StatesGroup):
     amount = State()
 
 
-@router.message(CommandStart())
 async def start(message: Message, command: CommandObject, state: FSMContext, runtime):
     await state.clear()
     if not command.args:
@@ -54,7 +50,6 @@ async def show_limit(message, runtime, order_id, actor, text=LIMIT_INSTRUCTIONS)
 CLIENT_VERBS = {"join", "lim", "limitok", "card", "invoice", "retrylink", "retrycard", "retryinv", "fake"}
 
 
-@router.callback_query(Action.filter(F.verb.in_(CLIENT_VERBS)))
 async def client_action(callback: CallbackQuery, callback_data: Action, state: FSMContext, runtime):
     verb, order_id, argument = callback_data.verb, callback_data.order, callback_data.arg
     actor = callback.from_user.id
@@ -128,7 +123,6 @@ async def change_limit(callback, state, runtime, verb, order_id, argument):
     await show_limit(message, runtime, order_id, actor, reply)
 
 
-@router.message(LimitInput.amount, F.text, ~F.text.startswith("/"))
 async def custom_limit(message: Message, state: FSMContext, runtime):
     value = message.text.strip()
     if not re.fullmatch(r"\d{1,12}([.,]\d{1,2})?", value):
@@ -148,3 +142,14 @@ async def custom_limit(message: Message, state: FSMContext, runtime):
         reply = str(exc)
     await state.clear()
     await show_limit(message, runtime, order_id, message.from_user.id, reply)
+
+
+def build_router():
+    router = Router(name="client")
+    router.message.register(start, CommandStart())
+    router.callback_query.register(client_action, Action.filter(F.verb.in_(CLIENT_VERBS)))
+    router.message.register(custom_limit, LimitInput.amount, F.text, ~F.text.startswith("/"))
+    return router
+
+
+router = build_router()

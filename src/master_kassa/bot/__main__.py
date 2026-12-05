@@ -10,18 +10,21 @@ from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
 from master_kassa.db.session import connect
 from master_kassa.llm.client import ChatCompletions
+from master_kassa.llm.investigation import Investigation
 from master_kassa.llm.parser import EstimateParseError, EstimateParser
 from master_kassa.mcp.arguments import ToolArguments
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.services.billing import Billing
+from master_kassa.services.claims import Claims
 from master_kassa.services.extra_work_payments import ExtraWorkGuard, ExtraWorkPoller
 from master_kassa.services.orders import FlowError, Orders, bootstrap
+from master_kassa.services.refunds import Refunds
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
 from master_kassa.workers.poller import Poller
 
-from . import client, extra_work, master, owner
+from . import claims, client, extra_work, master, owner
 from .notifications import Delivery
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,7 @@ class Runtime:
     stt: SpeechToText
     fake: FakeYooKassaMCP | None
     poller: Poller | None = None
+    claims: Claims | None = None
 
 
 async def errors(event: ErrorEvent):
@@ -52,6 +56,36 @@ async def errors(event: ErrorEvent):
         with suppress(Exception):
             await message.answer(text)
     return True
+
+
+def build_dispatcher(runtime: Runtime, chat) -> Dispatcher:
+    dp = Dispatcher(runtime=runtime)
+    dp.message.filter(F.chat.type == "private", F.from_user)
+    dp.callback_query.filter(F.message.chat.type == "private")
+    dp.errors.register(errors)
+    # Core forms have priority. Extra work accepts its own states and targeted replies.
+    # Claims handle their own states and new complaints from clients outside other dialogs.
+    dp.include_routers(client.build_router(), master.build_router(), owner.build_router())
+    extra_work.register_extra_work(dp, runtime.billing, chat)
+    claims.register_claims(dp)
+    return dp
+
+
+async def build_runtime(settings, sessions, catalog, transport, chat, stt, bot, *, return_url=None):
+    guard = ExtraWorkGuard(
+        sessions, transport, return_url or settings.payment_return_url,
+        tool_arguments=ToolArguments(settings.mcp_tools_schema),
+    )
+    business = await bootstrap(sessions, settings, catalog)
+    orders = Orders(sessions, business.id, catalog, EstimateParser(chat))
+    fake = transport if isinstance(transport, FakeYooKassaMCP) else None
+    runtime = Runtime(orders, Billing(orders, guard), stt, fake,
+                      claims=Claims(orders, Refunds(guard), Investigation(chat)))
+    dp = build_dispatcher(runtime, chat)
+    runtime.poller = ExtraWorkPoller(dp["extra"], business.id, interval=settings.poll_seconds,
+                                     reminder_hours=settings.reminder_hours)
+    delivery = Delivery(sessions, business.id, bot, fake=fake is not None)
+    return runtime, dp, delivery
 
 
 async def main():
@@ -73,10 +107,9 @@ async def main():
     engine, sessions = connect(settings.database_connection_url)
     async with AsyncExitStack() as exit_stack:
         exit_stack.push_async_callback(engine.dispose)
-        fake = FakeYooKassaMCP() if settings.mcp_mode == "fake" else None
-        transport = fake if fake is not None else YooKassaMCP(
-            settings.yookassa_mcp_token, settings.mcp_timeout_seconds, settings.mcp_read_attempts
-        )
+        transport = (FakeYooKassaMCP() if settings.mcp_mode == "fake" else YooKassaMCP(
+            settings.yookassa_mcp_token, settings.mcp_timeout_seconds, settings.mcp_read_attempts,
+        ))
         chat = None
         if settings.llm_api_key is not None:
             def redact(value: str) -> str:
@@ -95,22 +128,10 @@ async def main():
         profile = await bot.me()
         return_url = (settings.payment_return_url if settings.payment_return_url != "https://t.me/"
                       else f"https://t.me/{profile.username}")
-        guard = ExtraWorkGuard(sessions, transport, return_url, tool_arguments=ToolArguments(settings.mcp_tools_schema))
-        business = await bootstrap(sessions, settings, catalog)
-        orders = Orders(sessions, business.id, catalog, EstimateParser(chat))
-        runtime = Runtime(orders, Billing(orders, guard), stt, fake)
-        dp = Dispatcher(runtime=runtime)
-        dp.message.filter(F.chat.type == "private", F.from_user)
-        dp.callback_query.filter(F.message.chat.type == "private")
-        dp.errors.register(errors)
-        dp.include_routers(client.router, master.router, owner.router)
-        extra = extra_work.register_extra_work(dp, runtime.billing, chat)
-        poller = ExtraWorkPoller(extra, business.id, interval=settings.poll_seconds,
-                                 reminder_hours=settings.reminder_hours)
-        runtime.poller = poller
-        tasks = [asyncio.create_task(poller.run()),
-                 asyncio.create_task(Delivery(sessions, business.id, bot, fake=fake is not None,
-                                              renderer=extra_work.extra_renderer).run())]
+        runtime, dp, delivery = await build_runtime(
+            settings, sessions, catalog, transport, chat, stt, bot, return_url=return_url,
+        )
+        tasks = [asyncio.create_task(runtime.poller.run()), asyncio.create_task(delivery.run())]
         try:
             await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
         finally:

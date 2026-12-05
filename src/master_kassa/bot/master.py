@@ -19,8 +19,6 @@ from .common import action_of, send_long
 from .keyboards import Action, button, keyboard
 from .texts import MANUAL_ESTIMATE, money, moneyless
 
-router = Router(name="master")
-
 LABELS = {
     OrderStatus.ACCEPTED: "принят",
     OrderStatus.DIAGNOSTICS_PAID: "диагностика оплачена",
@@ -42,7 +40,6 @@ class EstimateInput(StatesGroup):
     manual = State()
 
 
-@router.message(Command("new"))
 async def create_order(message: Message, state: FSMContext, runtime):
     business = await runtime.orders.business()
     if message.from_user.id not in business.master_tg_ids:
@@ -52,7 +49,6 @@ async def create_order(message: Message, state: FSMContext, runtime):
     await message.answer("Как зовут клиента?")
 
 
-@router.message(Intake.name, F.text, ~F.text.startswith("/"))
 async def intake_name(message: Message, state: FSMContext):
     if not 1 <= len(message.text.strip()) <= 128:
         raise FlowError("Введите имя клиента, до 128 символов.")
@@ -61,7 +57,6 @@ async def intake_name(message: Message, state: FSMContext):
     await message.answer("Укажите телефон с кодом страны или email для чека.")
 
 
-@router.message(Intake.contact, F.text, ~F.text.startswith("/"))
 async def intake_contact(message: Message, state: FSMContext, runtime):
     decode_contact(message.text)
     await state.update_data(contact=message.text.strip())
@@ -69,7 +64,6 @@ async def intake_contact(message: Message, state: FSMContext, runtime):
     await message.answer(runtime.orders.catalog.messages.object_prompt)
 
 
-@router.message(Intake.asset, F.text, ~F.text.startswith("/"))
 async def intake_asset(message: Message, state: FSMContext, bot: Bot, runtime):
     profile = await bot.me()
     order = await runtime.orders.create(message.from_user.id, asset=message.text, **await state.get_data())
@@ -84,7 +78,6 @@ async def intake_asset(message: Message, state: FSMContext, bot: Bot, runtime):
     )
 
 
-@router.message(Command("orders"))
 async def active_orders(message: Message, runtime):
     rows = [[button(f"№{row.id} · {LABELS[row.status]}", "open", row.id)]
             for row in await runtime.orders.master_orders(message.from_user.id)]
@@ -97,7 +90,6 @@ async def active_orders(message: Message, runtime):
 MASTER_VERBS = {"open", "diag", "draft", "edit", "confirm", "begin", "done", "close"}
 
 
-@router.callback_query(Action.filter(F.verb.in_(MASTER_VERBS)))
 async def master_action(callback: CallbackQuery, callback_data: Action, state: FSMContext, runtime):
     verb, order_id = callback_data.verb, callback_data.order
     actor = callback.from_user.id
@@ -165,14 +157,12 @@ async def show_draft(message: Message, order_id: int, revision: int, lines, unma
     await send_long(message, "\n".join(parts), reply_markup=keyboard(options))
 
 
-@router.message(EstimateInput.transcript, F.text, ~F.text.startswith("/"))
 async def text_estimate(message: Message, state: FSMContext, runtime):
     order_id = (await state.get_data())["order_id"]
     result = await runtime.orders.propose_transcript(order_id, message.from_user.id, message.text)
     await show_draft(message, order_id, *result)
 
 
-@router.message(EstimateInput.transcript, F.voice)
 async def voice_estimate(message: Message, bot: Bot, state: FSMContext, runtime):
     started = datetime.now(UTC)
     order_id = (await state.get_data())["order_id"]
@@ -186,7 +176,6 @@ async def voice_estimate(message: Message, bot: Bot, state: FSMContext, runtime)
     await show_draft(message, order_id, *result)
 
 
-@router.message(EstimateInput.manual, F.text, ~F.text.startswith("/"))
 async def manual_estimate(message: Message, state: FSMContext, runtime):
     data = await state.get_data()
     items = []
@@ -201,3 +190,21 @@ async def manual_estimate(message: Message, state: FSMContext, runtime):
     )
     await state.clear()
     await show_draft(message, data["order_id"], *result)
+
+
+def build_router():
+    router = Router(name="master")
+    plain_text = F.text & ~F.text.startswith("/")
+    router.message.register(create_order, Command("new"))
+    router.message.register(intake_name, Intake.name, plain_text)
+    router.message.register(intake_contact, Intake.contact, plain_text)
+    router.message.register(intake_asset, Intake.asset, plain_text)
+    router.message.register(active_orders, Command("orders"))
+    router.callback_query.register(master_action, Action.filter(F.verb.in_(MASTER_VERBS)))
+    router.message.register(text_estimate, EstimateInput.transcript, plain_text)
+    router.message.register(voice_estimate, EstimateInput.transcript, F.voice)
+    router.message.register(manual_estimate, EstimateInput.manual, plain_text)
+    return router
+
+
+router = build_router()

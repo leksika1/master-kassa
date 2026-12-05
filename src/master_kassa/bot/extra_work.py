@@ -10,36 +10,26 @@ from aiogram.types import CallbackQuery, ForceReply, Message
 from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.states import OrderStatus
 from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
-from master_kassa.services.extra_work import ExtraWork, NOTICE, items_text
+from master_kassa.services.extra_work import ExtraWork, items_text
 from master_kassa.services.orders import FlowError
 
 from .common import action_of, message_action, send_long
 from .keyboards import Action, button, keyboard
-from .notifications import render
+from .notifications import render as extra_renderer
 from .texts import money
-
-router = Router(name="extra_work")
 
 
 def register_extra_work(dispatcher, billing, chat):
     extra = ExtraWork(billing, ReplyClassifier(chat), ExplanationWriter(chat))
     dispatcher["extra"] = extra
-    dispatcher.include_router(router)
+    dispatcher.include_router(build_router())
     return extra
 
 
 class ExtraInput(StatesGroup):
     finding = State()
     answer = State()
-
-
-def extra_renderer(notification, fake):
-    if notification.kind != NOTICE:
-        return render(notification, fake)
-    order_id = notification.work_order_id
-    data = notification.data
-    buttons = [[button(label, verb, order_id, arg)] for label, verb, arg in data["buttons"]]
-    return f"Заказ №{order_id}. {data['text']}", keyboard(*buttons) if buttons else None
+    client_reply = State()
 
 
 async def start_finding(message, state, runtime, order_id, actor):
@@ -52,7 +42,6 @@ async def start_finding(message, state, runtime, order_id, actor):
     await message.answer("Опишите голосом или текстом, что нашли и какие работы и детали нужны.")
 
 
-@router.message(Command("extra"))
 async def choose_order(message: Message, command: CommandObject, state: FSMContext, runtime):
     actor = message.from_user.id
     if command.args and command.args.isdecimal() and len(command.args) <= 10:
@@ -82,12 +71,10 @@ async def show_proposal(message, state, extra, action):
                     ))
 
 
-@router.message(ExtraInput.finding, F.text, ~F.text.startswith("/"))
 async def finding_text(message: Message, state: FSMContext, extra):
     await show_proposal(message, state, extra, message_action(message, message.text))
 
 
-@router.message(ExtraInput.finding, F.voice)
 async def finding_voice(message: Message, state: FSMContext, bot: Bot, runtime, extra):
     if message.voice.duration > 240 or (message.voice.file_size or 0) > 19_000_000:
         raise FlowError("Пришлите запись до 4 минут или опишите работы текстом.")
@@ -98,13 +85,11 @@ async def finding_voice(message: Message, state: FSMContext, bot: Bot, runtime, 
     await show_proposal(message, state, extra, message_action(message, transcript))
 
 
-@router.callback_query(Action.filter(F.verb == "x_new"))
 async def new_extra(callback: CallbackQuery, callback_data: Action, state: FSMContext, runtime):
     await start_finding(callback.message, state, runtime, callback_data.order, callback.from_user.id)
     await callback.answer()
 
 
-@router.callback_query(Action.filter(F.verb.in_({"x_confirm", "x_done", "x_retry"})))
 async def change_extra(callback: CallbackQuery, callback_data: Action, extra):
     order_id = callback_data.order
     target = int(callback_data.arg)
@@ -124,7 +109,6 @@ async def change_extra(callback: CallbackQuery, callback_data: Action, extra):
     await callback.message.answer(prompt)
 
 
-@router.callback_query(Action.filter(F.verb.in_({"x_yes", "x_no", "x_reply"})))
 async def client_reply(callback: CallbackQuery, callback_data: Action, state: FSMContext, extra):
     order = callback_data.order
     draft_id, version = map(int, callback_data.arg.split("."))
@@ -135,12 +119,16 @@ async def client_reply(callback: CallbackQuery, callback_data: Action, state: FS
             "Напишите, согласны ли вы с этой сметой или какие позиции изменить. Можно задать вопрос мастеру.",
             reply_markup=ForceReply(),
         )
+        await state.set_state(ExtraInput.client_reply)
         await state.update_data(extra_reply={"order": order, "draft": draft_id, "version": version,
                                              "message_id": sent.message_id})
     else:
         answer = "Согласен" if verb == "x_yes" else "Отказаться"
         outcome = await extra.reply(order, draft_id, version, action_of(callback, answer),
                                     choice="yes" if verb == "x_yes" else "no")
+        prompt = (await state.get_data()).get("extra_reply")
+        if prompt and (prompt["order"], prompt["draft"], prompt["version"]) == (order, draft_id, version):
+            await finish_client_reply(state)
         await callback.message.answer(REPLIES[outcome])
     await callback.answer()
 
@@ -166,16 +154,26 @@ async def client_reply_target(message: Message, state: FSMContext, extra):
     return {"extra_target": target} if target else False
 
 
-@router.message(StateFilter(None), F.reply_to_message, F.text, ~F.text.startswith("/"), client_reply_target)
-async def client_text(message: Message, extra, extra_target):
+async def finish_client_reply(state):
+    if await state.get_state() == ExtraInput.client_reply.state:
+        await state.set_state(None)
+    await state.update_data(extra_reply=None)
+
+
+async def client_text(message: Message, extra, extra_target, state: FSMContext | None = None):
     result = await extra.reply(
         *extra_target, message_action(message, message.text), reply_to=message.reply_to_message.message_id,
     )
+    if state is not None:
+        await finish_client_reply(state)
     if result in REPLIES:
         await message.answer(REPLIES[result])
 
 
-@router.callback_query(Action.filter(F.verb == "x_answer"))
+async def reply_to_offer(message: Message):
+    await message.answer("Ответьте на сообщение с актуальной сметой допработ.")
+
+
 async def ask_master(callback: CallbackQuery, callback_data: Action, state: FSMContext, extra):
     question_id = int(callback_data.arg)
     await extra.check_question(callback_data.order, question_id, callback.from_user.id)
@@ -185,9 +183,28 @@ async def ask_master(callback: CallbackQuery, callback_data: Action, state: FSMC
     await callback.message.answer("Напишите ответ клиенту.")
 
 
-@router.message(ExtraInput.answer, F.text, ~F.text.startswith("/"))
 async def master_answer(message: Message, state: FSMContext, extra):
     data = await state.get_data()
     await extra.answer(data["order_id"], data["question_id"], message_action(message, message.text))
     await state.clear()
     await message.answer("Ответ отправлен клиенту.")
+
+
+def build_router():
+    router = Router(name="extra_work")
+    plain_text = F.text & ~F.text.startswith("/")
+    router.message.register(choose_order, Command("extra"))
+    router.message.register(finding_text, ExtraInput.finding, plain_text)
+    router.message.register(finding_voice, ExtraInput.finding, F.voice)
+    router.message.register(client_text, StateFilter(None, ExtraInput.client_reply),
+                            F.reply_to_message, plain_text, client_reply_target)
+    router.message.register(reply_to_offer, ExtraInput.client_reply, plain_text)
+    router.message.register(master_answer, ExtraInput.answer, plain_text)
+    router.callback_query.register(new_extra, Action.filter(F.verb == "x_new"))
+    router.callback_query.register(change_extra, Action.filter(F.verb.in_({"x_confirm", "x_done", "x_retry"})))
+    router.callback_query.register(client_reply, Action.filter(F.verb.in_({"x_yes", "x_no", "x_reply"})))
+    router.callback_query.register(ask_master, Action.filter(F.verb == "x_answer"))
+    return router
+
+
+router = build_router()

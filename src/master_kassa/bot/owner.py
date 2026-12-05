@@ -7,10 +7,6 @@ from master_kassa.db.models import WorkOrder
 from master_kassa.domain.states import OperationStatus, OrderStatus
 from master_kassa.services.orders import FlowError
 
-router = Router(name="owner")
-
-
-@router.message(Command("owner"))
 async def owner_dashboard(message: Message, runtime):
     business = await runtime.orders.business()
     if message.from_user.id not in business.owner_tg_ids:
@@ -22,7 +18,6 @@ async def owner_dashboard(message: Message, runtime):
     await message.answer(f"{business.name}\nАктивных заказов: {active}")
 
 
-@router.message(Command("reconcile"))
 async def reconcile_checkout(message: Message, command: CommandObject, runtime):
     business = await runtime.orders.business()
     if message.from_user.id not in business.owner_tg_ids:
@@ -39,5 +34,14 @@ async def reconcile_checkout(message: Message, command: CommandObject, runtime):
     await message.answer(text)
 
 
-# TODO(phase-3): owner approval for refunds and warranty decisions.
+def build_router():
+    router = Router(name="owner")
+    router.message.register(owner_dashboard, Command("owner"))
+    router.message.register(reconcile_checkout, Command("reconcile"))
+    return router
+
+
+router = build_router()
+
+
 # TODO(phase-4): route business questions to tenant-scoped read tools.

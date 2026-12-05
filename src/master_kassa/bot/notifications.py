@@ -7,12 +7,26 @@ from sqlalchemy import select
 
 from master_kassa.db.models import Notification, PaymentOp, WorkOrder, now, utc
 from master_kassa.domain.states import OperationStatus, Purpose
+from master_kassa.services.extra_work import NOTICE
 
+from .claims import proposal_card
 from .keyboards import button, keyboard, limit_keyboard
 from .texts import ACCEPT_CHECKOUT, START_CONSENT, money
 
 logger = logging.getLogger(__name__)
 PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы"}
+
+
+def _claim_card_parts(text: str):
+    # Each Unicode character needs at most two UTF-16 code units.
+    limit = 2000
+    while len(text) > limit:
+        end = text.rfind("\n", limit // 2, limit)
+        if end == -1:
+            end = limit
+        yield text[:end]
+        text = text[end:].lstrip("\n")
+    yield text
 
 
 def render(notification, fake: bool):
@@ -21,7 +35,10 @@ def render(notification, fake: bool):
     prefix = f"Заказ №{order}. "
     price = money(data["amount"]) if "amount" in data else ""
     markup = None
-    if kind in {"checkout", "reminder"}:
+    if kind == NOTICE:
+        buttons = [[button(label, verb, order, arg)] for label, verb, arg in data["buttons"]]
+        text, markup = data["text"], keyboard(*buttons) if buttons else None
+    elif kind in {"checkout", "reminder"}:
         text = ("Ссылка на оплату ещё действует" if kind == "reminder" else
                 f"К оплате за {subject} {price}")
         if fake:
@@ -83,6 +100,30 @@ def render(notification, fake: bool):
                 f"Затем отправьте /reconcile {data['operation_id']} ID")
     elif kind == "overdue":
         text = f"Клиент ещё не оплатил ({subject})."
+    elif kind == "claim_proposal":
+        text, markup = proposal_card(data)
+    elif kind == "claim_resolution":
+        text = f"Претензия №{data['claim_id']}. {data['message']}"
+    elif kind == "refund_status":
+        text = f"Возврат {price} выполнен." if data["status"] == "succeeded" else f"Возврат {price} отменён."
+        if data.get("claim_id"):
+            text = f"Претензия №{data['claim_id']}. {text}"
+        if data.get("fiscal"):
+            text += f" Фискальный документ №{data['fiscal']}."
+        if data.get("message") and data["status"] == "succeeded":
+            text += f"\n{data['message']}"
+    elif kind == "refund_manual":
+        text = (f"Проверьте возврат {price} вручную в ЮKassa. "
+                f"Код операции {data['operation_key']}.")
+        if data.get("claim_id"):
+            text = f"Претензия №{data['claim_id']}. {text}"
+    elif kind == "refund_receipt":
+        text = ("Чек возврата зарегистрирован." if data["status"] == "succeeded"
+                else "ЮKassa сообщила об ошибке регистрации чека возврата.")
+        if data.get("claim_id"):
+            text = f"Претензия №{data['claim_id']}. {text}"
+        if data.get("fiscal"):
+            text += f" Фискальный документ №{data['fiscal']}."
     else:
         raise ValueError("Unknown notification kind")
     return prefix + text, markup
@@ -136,6 +177,10 @@ class Delivery:
                             await self.bot.send_message(event.recipient, text)
                             text = "Позиции чека"
                         text += "\n" + line
+                elif event.kind == "claim_proposal":
+                    *parts, text = _claim_card_parts(text)
+                    for part in parts:
+                        await self.bot.send_message(event.recipient, part)
                 sent = await self.bot.send_message(event.recipient, text, reply_markup=markup)
             except Exception as exc:
                 logger.warning("notification_failed id=%s type=%s", event.id, type(exc).__name__)
