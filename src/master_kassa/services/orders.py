@@ -7,11 +7,11 @@ from secrets import token_urlsafe
 from sqlalchemy import select, update
 
 from master_kassa.codifier import Catalog
-from master_kassa.db.models import Approval, Asset, Business, Client, EstimateLine, WorkOrder, now
+from master_kassa.db.models import Approval, Asset, Business, Client, EstimateLine, PaymentOp, WorkOrder, now
 from master_kassa.db.repositories import locked_order, notify, order_lines, snapshot
 from master_kassa.domain.estimate import Line, estimate, total_amount
 from master_kassa.domain.receipt import ReceiptCustomer
-from master_kassa.domain.states import ConsentType, LineStatus, OrderStatus, Purpose
+from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.llm.parser import EstimateParser
 from master_kassa.rules.consent import HumanAction, from_action
 
@@ -203,6 +203,17 @@ class Orders:
             order = await self.master_order(session, order_id, actor)
             if order.status != OrderStatus.PAID:
                 raise FlowError("Заказ можно закрыть после оплаты.")
+            unpaid_extra = select(EstimateLine.id).where(
+                EstimateLine.work_order_id == order.id, EstimateLine.kind == "extra",
+                EstimateLine.status.in_((LineStatus.APPROVED, LineStatus.DONE)),
+                ~select(PaymentOp.id).where(
+                    PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA,
+                    PaymentOp.master_approval_id == EstimateLine.approval_id,
+                    PaymentOp.status == OperationStatus.SUCCEEDED,
+                ).exists(),
+            )
+            if await session.scalar(unpaid_extra.limit(1)) is not None:
+                raise FlowError("Заказ можно закрыть после оплаты согласованных допработ.")
             order.status, order.closed_at = OrderStatus.CLOSED, now()
             await session.execute(update(Approval).where(
                 Approval.work_order_id == order.id,

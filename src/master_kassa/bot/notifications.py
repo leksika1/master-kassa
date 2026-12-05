@@ -89,8 +89,9 @@ def render(notification, fake: bool):
 
 
 class Delivery:
-    def __init__(self, sessions, business_id, bot, *, fake: bool):
+    def __init__(self, sessions, business_id, bot, *, fake: bool, renderer=render):
         self.sessions, self.business_id, self.bot, self.fake = sessions, business_id, bot, fake
+        self.renderer = renderer
 
     async def run(self):
         while True:
@@ -123,7 +124,7 @@ class Delivery:
                         continue
                 event.next_attempt_at = now() + timedelta(minutes=2)
             try:
-                text, markup = render(event, self.fake)
+                text, markup = self.renderer(event, self.fake)
                 if event.kind == "paid_client":
                     rows = [
                         f"{row['description']} × {row['quantity']} · "
@@ -135,13 +136,15 @@ class Delivery:
                             await self.bot.send_message(event.recipient, text)
                             text = "Позиции чека"
                         text += "\n" + line
-                await self.bot.send_message(event.recipient, text, reply_markup=markup)
+                sent = await self.bot.send_message(event.recipient, text, reply_markup=markup)
             except Exception as exc:
                 logger.warning("notification_failed id=%s type=%s", event.id, type(exc).__name__)
                 continue
             async with self.sessions.begin() as session:
                 event = await session.get(Notification, event.id, with_for_update=True)
                 event.delivered_at = now()
+                if event.data.get("offer"):
+                    event.data = {**event.data, "message_id": sent.message_id}
                 if event.kind == "checkout" and event.data["purpose"] == Purpose.FINAL:
                     order = await session.get(WorkOrder, event.work_order_id, with_for_update=True)
                     if order.voice_received_at and order.voice_link_logged_at is None:
