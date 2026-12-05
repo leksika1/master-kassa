@@ -1,4 +1,5 @@
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -13,9 +14,7 @@ def normalize(text: str) -> str:
 
 
 ShortText = Annotated[str, Field(min_length=1, max_length=128)]
-Limit = Annotated[
-    Price | Literal[0], Field(description="Nonnegative RUB amount")
-]
+Limit = Annotated[Decimal, Field(ge=0, max_digits=14, decimal_places=2)]
 
 
 class ConfigModel(BaseModel):
@@ -109,6 +108,17 @@ class UniqueLoader(yaml.SafeLoader):
                 raise ValueError(f"Повтор ключа «{key}», строка {key_node.start_mark.line + 1}")
             keys.add(key)
         return super().construct_mapping(node, deep=deep)
+
+
+def decimal_scalar(loader: UniqueLoader, node) -> Decimal:
+    value = loader.construct_scalar(node).replace("_", "")
+    try:
+        return Decimal(value)
+    except ArithmeticError:
+        raise ValueError(f"Недопустимое число «{value}», строка {node.start_mark.line + 1}") from None
+
+
+UniqueLoader.add_constructor("tag:yaml.org,2002:float", decimal_scalar)
 
 
 def load_catalog(path: Path | str) -> Catalog:
