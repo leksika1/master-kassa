@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -42,11 +41,9 @@ def core_catalog():
 
 
 @pytest.fixture
-def core_tmp_path():
-    cache = ROOT / ".pytest_cache"
-    cache.mkdir(exist_ok=True)
-    with TemporaryDirectory(prefix="core-", dir=cache) as folder:
-        yield Path(folder)
+def core_tmp_path(tmp_path):
+    # Honors TMP/TEMP, so sandboxed runs can point it at a writable folder.
+    return tmp_path
 
 
 @pytest.fixture

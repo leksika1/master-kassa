@@ -66,7 +66,9 @@ async def test_consents_include_declines_but_exclude_inconclusive_replies(seed):
 
 async def test_unpaid_strictly_older_than_threshold(seed, at):
     result = await seed.analytics.unpaid(3, at)
-    assert result.data["orders"] == [{"order_id": seed.unpaid_order, "client": "Борис", "amount_rub": 6500}]
+    assert result.data["orders"] == [{"order_id": seed.unpaid_order, "client": "Борис", "amount_rub": 6500,
+                                      "obligations": [{"purpose": "final", "amount_rub": 6500,
+                                                       "link_status": "active", "link_expires_at": None}]}]
     assert result.data["total_rub"] == 6500
     assert "79001234567" not in result.text
     assert (await seed.analytics.unpaid(2, at)).data["count"] == 2
@@ -99,15 +101,17 @@ async def test_refund_uses_linked_claim_warranty_instead_of_generic_description(
 async def test_revenue_by_purpose_category_master_and_average(seed):
     analytics = seed.analytics
     extra = await analytics.revenue(NOVEMBER, "extra", "category")
-    assert extra.data == {"count": 1, "total_rub": Decimal("3456.78"), "average_check_rub": Decimal("3456.78"),
-                          "groups": [{"group": "labor", "amount_rub": 2000},
-                                     {"group": "parts", "amount_rub": Decimal("1456.78")}]}
+    assert extra.data["by_time"]["reconciliation"] == {
+        "count": 1, "total_rub": Decimal("3456.78"), "average_check_rub": Decimal("3456.78"),
+        "groups": [{"group": "labor", "amount_rub": 2000}, {"group": "parts", "amount_rub": Decimal("1456.78")}],
+    }
     part = await analytics.revenue(NOVEMBER, "extra", "master", "parts")
-    assert part.data["groups"] == [{"group": 44, "amount_rub": Decimal("1456.78")}]
+    assert part.data["by_time"]["reconciliation"]["groups"] == [{"group": 44, "amount_rub": Decimal("1456.78")}]
     diagnostics = await analytics.revenue(DECEMBER, "diagnostics", "master")
-    assert diagnostics.data["groups"] == [{"group": 44, "amount_rub": 1500}, {"group": 45, "amount_rub": 2300}]
-    assert diagnostics.data["average_check_rub"] == 1900
-    assert (await analytics.revenue(EMPTY)).data["average_check_rub"] is None
+    bucket = diagnostics.data["by_time"]["reconciliation"]
+    assert bucket["groups"] == [{"group": 44, "amount_rub": 1500}, {"group": 45, "amount_rub": 2300}]
+    assert bucket["average_check_rub"] == 1900
+    assert (await analytics.revenue(EMPTY)).data["by_time"]["provider"]["average_check_rub"] is None
 
 
 async def test_voice_average_uses_only_valid_samples(seed):

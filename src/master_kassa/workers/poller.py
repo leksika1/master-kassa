@@ -13,6 +13,7 @@ from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
 from master_kassa.mcp.types import MCPError
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.services.billing import card_key, schedule_link
+from master_kassa.services.payment_observation import checkout_metadata, record_payment_observation
 
 logger = logging.getLogger(__name__)
 TERMINAL_RECEIPTS = ("succeeded", "canceled")
@@ -75,6 +76,7 @@ class Poller:
         args = {"order_id": operation.work_order_id}
         payment_id = operation.payment_id
         payment = {}
+        invoice = {}
         if operation.invoice_id:
             invoice = await self.guard.get_invoice(operation.invoice_id, **args)
             status = self._verify(invoice, operation.invoice_id, operation.amount)
@@ -102,7 +104,8 @@ class Poller:
                 receipt = await self._receipt(operation.work_order_id, payment_id=payment_id)
             except MCPError:
                 logger.warning("receipt_unavailable operation_id=%s", operation.id)
-        await self._apply_payment(operation, status, payment_id, payment, receipt)
+        observation = checkout_metadata(invoice or payment, invoice=bool(operation.invoice_id))
+        await self._apply_payment(operation, status, payment_id, {**payment, **observation}, receipt)
 
     async def _receipt(self, order_id, **filters):
         seen = set()
@@ -132,6 +135,7 @@ class Poller:
                 operation.status == OperationStatus.SUCCEEDED and status != OperationStatus.SUCCEEDED
             ):
                 return
+            record_payment_observation(operation, status, payment)
             if operation.receipt_status in TERMINAL_RECEIPTS:
                 return
             client = await session.get(Client, order.client_id)

@@ -4,13 +4,14 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, select
 
 from master_kassa.codifier.catalog import Catalog
-from master_kassa.db.models import Approval, Client, EstimateLine, Notification, PaymentOp, RefundOp, WorkOrder, utc
+from master_kassa.db.models import Approval, EstimateLine, Notification, PaymentOp, RefundOp, WorkOrder, utc
 from master_kassa.db.session import Sessions
 from master_kassa.domain.money import rub
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
+from master_kassa.services.unpaid import find_unpaid
 
 BUSINESS_TIME = timezone(timedelta(hours=3), "MSK")
 ZERO = Decimal("0.00")
@@ -45,6 +46,7 @@ class Period:
 class Report:
     data: dict
     text: str
+    metrics: dict[str, str] | None = None
 
 
 def within(column, period: Period):
@@ -177,26 +179,35 @@ class Analytics:
         )
 
     async def unpaid(self, older_than_days: int, at: datetime) -> Report:
-        async with self.sessions() as session:
-            rows = (await session.execute(select(WorkOrder.id, Client.name, PaymentOp.amount)
-                .join(PaymentOp, PaymentOp.work_order_id == WorkOrder.id).join(Client).where(
-                    WorkOrder.business_id == self.business_id, Client.business_id == self.business_id,
-                    WorkOrder.status != OrderStatus.CLOSED, PaymentOp.status == OperationStatus.PENDING,
-                    PaymentOp.created_at < at - timedelta(days=older_than_days),
-                    or_(PaymentOp.payment_id.is_not(None), PaymentOp.invoice_id.is_not(None)),
-                ).order_by(WorkOrder.id))).all()
-        orders: dict[int, tuple[str, Decimal]] = {}
-        for order_id, name, amount in rows:
-            orders[order_id] = (label(name), orders.get(order_id, ("", ZERO))[1] + amount)
-        total = sum((amount for _, amount in orders.values()), ZERO)
+        debts = await find_unpaid(self.sessions, self.business_id, at - timedelta(days=older_than_days), at)
+        orders: dict[int, dict] = {}
+        titles = {Purpose.DIAGNOSTICS: "Диагностика", Purpose.FINAL: "Ремонт", Purpose.EXTRA: "Допработы"}
+        states = {"expired": "срок истёк", "active": "действует", "canceled": "отменена",
+                  "not_issued": "не выставлена", "unverified": "статус уточняется", "unavailable": "нет ссылки"}
+        for debt in debts:
+            row = orders.setdefault(debt.order_id, {
+                "order_id": debt.order_id, "client": label(debt.client), "amount_rub": ZERO, "obligations": [],
+            })
+            row["amount_rub"] += debt.amount
+            row["obligations"].append({"purpose": debt.purpose, "amount_rub": debt.amount,
+                                       "link_status": debt.link_status, "link_expires_at": debt.link_expires_at})
+        total = sum((row["amount_rub"] for row in orders.values()), ZERO)
+        summary = f"Долги старше {older_than_days} дн.: {len(orders)} заказов на {money(total)}."
+        lines = []
+        for row in orders.values():
+            links = []
+            for item in row["obligations"]:
+                expires = item["link_expires_at"]
+                deadline = f" (до {expires.astimezone(BUSINESS_TIME):%d.%m.%Y %H:%M} МСК)" if expires else ""
+                links.append(f"{titles[item['purpose']]} {money(item['amount_rub'])}, "
+                             f"ссылка: {states[item['link_status']]}{deadline}")
+            lines.append(f"Заказ №{row['order_id']} · {row['client']} · {money(row['amount_rub'])}. "
+                         + " / ".join(links))
+        text = details(summary, lines)
         return Report(
-            {"count": len(orders), "older_than_days": older_than_days, "total_rub": total, "orders": [
-                {"order_id": order_id, "client": name, "amount_rub": amount}
-                for order_id, (name, amount) in list(orders.items())[:DETAIL_LIMIT]
-            ]},
-            details(f"Не оплачены дольше {older_than_days} дн.: {len(orders)} заказов на {money(total)}.",
-                    [f"Заказ №{order_id} · {name} · {money(amount)}"
-                     for order_id, (name, amount) in orders.items()]),
+            {"count": len(orders), "older_than_days": older_than_days, "total_rub": total,
+             "orders": list(orders.values())[:DETAIL_LIMIT]},
+            text, {"total_debt": summary, "debtors_and_link_statuses": text},
         )
 
     async def refunds_by_reason(self, period: Period) -> Report:
@@ -237,11 +248,11 @@ class Analytics:
         self, period: Period, purpose: Purpose | None = None,
         group_by: Literal["category", "master"] | None = None, category: str | None = None,
     ) -> Report:
-        query = select(PaymentOp.id, PaymentOp.amount, WorkOrder.master_tg_id).join_from(
+        query = select(PaymentOp.id, PaymentOp.amount, PaymentOp.provider_paid_at, WorkOrder.master_tg_id).join_from(
             PaymentOp, WorkOrder, PaymentOp.work_order_id == WorkOrder.id,
         ).where(
             WorkOrder.business_id == self.business_id, PaymentOp.status == OperationStatus.SUCCEEDED,
-            within(func.coalesce(PaymentOp.reconciled_at, PaymentOp.created_at), period),
+            within(func.coalesce(PaymentOp.provider_paid_at, PaymentOp.reconciled_at), period),
         )
         if purpose is not None:
             query = query.where(PaymentOp.purpose == purpose)
@@ -252,6 +263,42 @@ class Analytics:
             ))
         async with self.sessions() as session:
             rows = (await session.execute(query.order_by(PaymentOp.id))).all()
+        provider_rows = [row for row in rows if row.provider_paid_at is not None]
+        reconciled_rows = [row for row in rows if row.provider_paid_at is None]
+        buckets = {}
+        summaries = []
+        metrics = {}
+        purpose_labels = {Purpose.DIAGNOSTICS: " за диагностику", Purpose.EXTRA: " за допработы",
+                          Purpose.FINAL: " за ремонт"}
+        scope = purpose_labels.get(purpose, "") + (f" · {category}" if category else "")
+        for key, title, bucket in (
+            ("provider", f"Оплаты{scope} по времени оплаты в ЮKassa за период {period.label}", provider_rows),
+            ("reconciliation", f"Оплаты{scope}, подтверждённые при сверке за период {period.label}", reconciled_rows),
+        ):
+            if not bucket and (rows or key == "reconciliation"):
+                continue
+            values = self._revenue_values(bucket, group_by, category)
+            count, total, average = values["count"], values["total_rub"], values["average_check_rub"]
+            buckets[key] = {**values, "groups": values["groups"][:DETAIL_LIMIT]}
+            total_text = f"{title}: {money(total)}. Число оплат: {count}."
+            if average is None:
+                average_text = "Средний чек недоступен."
+            else:
+                average_text = f"Средний чек: {money(average)}."
+            metrics[f"{key}_total_and_count"] = total_text
+            metrics[f"{key}_average_check"] = f"{title}. {average_text}"
+            groups_text = [
+                f"{'Мастер ' if group_by == 'master' else ''}{row['group']} · {money(row['amount_rub'])}"
+                for row in values["groups"]
+            ]
+            summary = details(f"{total_text} {average_text}", groups_text)
+            if groups_text:
+                metrics[f"{key}_breakdown"] = summary
+            summaries.append(summary)
+        text = "\n".join(summaries)
+        return Report({"by_time": buckets}, text, {"summary": text, **metrics})
+
+    def _revenue_values(self, rows, group_by, category) -> dict:
         groups: dict[str | int, Decimal] = defaultdict(lambda: ZERO)
         amounts: dict[int, Decimal] = defaultdict(lambda: ZERO)
         for row in rows:
@@ -268,17 +315,8 @@ class Analytics:
             amounts[row.id] += amount
         count, total = len(amounts), sum(amounts.values(), ZERO)
         average = rub(total / count) if count else None
-        average_text = f"Средний чек: {money(average)}." if average is not None else "Средний чек недоступен."
-        purpose_labels = {Purpose.DIAGNOSTICS: " за диагностику", Purpose.EXTRA: " за допработы",
-                          Purpose.FINAL: " за ремонт"}
-        scope = purpose_labels.get(purpose, "") + (f" · {category}" if category else "")
         breakdown = [{"group": key, "amount_rub": amount} for key, amount in sorted(groups.items())]
-        return Report(
-            {"count": count, "total_rub": total, "average_check_rub": average, "groups": breakdown[:DETAIL_LIMIT]},
-            details(f"Выручка{scope} за период {period.label}: {money(total)}. Оплат: {count}. {average_text}",
-                    [f"{'Мастер ' if group_by == 'master' else ''}{row['group']} · {money(row['amount_rub'])}"
-                     for row in breakdown]),
-        )
+        return {"count": count, "total_rub": total, "average_check_rub": average, "groups": breakdown}
 
     async def voice_to_payment_link(self, period: Period) -> Report:
         async with self.sessions() as session:

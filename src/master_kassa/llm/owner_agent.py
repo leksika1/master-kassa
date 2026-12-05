@@ -1,13 +1,12 @@
 import json
-import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
-from openai import OpenAIError
+from openai import AsyncOpenAI, OpenAIError
+from pydantic import SecretStr
 
-from master_kassa.llm.client import ChatCompletions
 from master_kassa.llm.owner_prompts import OWNER_SYSTEM
 from master_kassa.llm.owner_tools import OwnerTools, ToolDenied, ToolFailure
 from master_kassa.services.analytics import Report
@@ -16,16 +15,6 @@ MAX_TURNS = 6
 MAX_CALLS = 12
 NO_DATA = "Не удалось получить данные для ответа. Уточните вопрос или период."
 READ_ONLY = "В чате аналитики доступны только сведения о заказах и оплатах."
-NUMBER = re.compile(r"[+−-]?\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)*")
-NUMBER_WORD = re.compile(
-    r"\b(?:нул\w*|один|одна|одно|одну|одни|одного|одной|дв[аеух]\w*|три|тр[её]х|четыр\w*|"
-    r"пят[ьи]\w*|шест[ьи]\w*|сем[ьи]\w*|восем\w*|восьм\w*|девят\w*|десят\w*|"
-    r"\w+надцат\w*|\w+десят\w*|сто|ста|сот\w*|\w+сот\w*|двести|триста|сорок\w*|"
-    r"тыс\w*|млн|млрд|миллион\w*|миллиард\w*|полтор\w*|половин\w*|"
-    r"перв\w*|втор\w*|трет\w*|четв[её]рт\w*|одиннадцат\w*|"
-    r"zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion)\b",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -45,7 +34,14 @@ class ToolChat(Protocol):
     async def tool_turn(self, messages: list[dict], tools: list[dict]) -> Turn: ...
 
 
-class OwnerChatCompletions(ChatCompletions):
+class OwnerChatCompletions:
+    def __init__(self, key: SecretStr, base_url: str | None, model: str, redact: Callable[[str], str]):
+        self._client = AsyncOpenAI(api_key=key.get_secret_value(), base_url=base_url, timeout=35, max_retries=1)
+        self.model, self._redact = model, redact
+
+    async def close(self) -> None:
+        await self._client.close()
+
     def _redact_value(self, value):
         if isinstance(value, str):
             return self._redact(value)
@@ -82,33 +78,24 @@ class OwnerChatCompletions(ChatCompletions):
         return Turn(reply.content, calls)
 
 
-def numbers(text: str) -> set[Decimal | str]:
-    result = set()
-    for token in NUMBER.findall(text):
-        normalized = re.sub(r"\s", "", token).replace(",", ".").replace("−", "-")
-        try:
-            result.add(Decimal(normalized))
-        except InvalidOperation:
-            result.add(normalized)
-    return result
+def render_metrics(content: str | None, metrics: dict[str, str]) -> str | None:
+    def plan_object(pairs):
+        if len(pairs) != 1 or pairs[0][0] != "metrics":
+            raise ValueError("Expected one metrics field")
+        return dict(pairs)
 
-
-def numeric_facts(value) -> set[Decimal]:
-    if isinstance(value, dict):
-        return numeric_facts(list(value.values()))
-    if isinstance(value, list):
-        return set().union(*(numeric_facts(item) for item in value))
-    if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
-        return {Decimal(value)}
-    return set()
-
-
-def grounded(answer: str, reports: list[Report]) -> bool:
-    # Keep derived scales, percentages, scientific notation and written-out numerals out of prose.
-    if NUMBER_WORD.search(answer) or re.search(r"[%‰²³¼½¾]|\d[eе][+−-]?\d|\d\s*[x×*/]\s*\d", answer, re.I):
-        return False
-    allowed = set().union(*(numbers(report.text) | numeric_facts(report.data) for report in reports))
-    return numbers(answer) <= allowed
+    if not content or len(content) > 3700:
+        return None
+    try:
+        plan = json.loads(content, object_pairs_hook=plan_object)
+    except (ValueError, RecursionError):
+        return None
+    ids = plan.get("metrics") if isinstance(plan, dict) else None
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_CALLS:
+        return None
+    if any(not isinstance(key, str) or key not in metrics for key in ids) or len(set(ids)) != len(ids):
+        return None
+    return "\n\n".join(dict.fromkeys(metrics[key] for key in ids))
 
 
 class OwnerAgent:
@@ -122,6 +109,7 @@ class OwnerAgent:
         ]
         schema = tools.schema()
         reports: list[Report] = []
+        metrics: dict[str, str] = {}
         call_count = 0
         denied = False
         for _ in range(MAX_TURNS):
@@ -130,8 +118,8 @@ class OwnerAgent:
             except ValueError:
                 break
             if not turn.calls:
-                answer = (turn.content or "").strip()
-                if not denied and reports and 0 < len(answer) <= 3700 and grounded(answer, reports):
+                answer = render_metrics(turn.content, metrics)
+                if not denied and answer is not None:
                     return answer
                 break
             if call_count + len(turn.calls) > MAX_CALLS:
@@ -149,7 +137,11 @@ class OwnerAgent:
                     payload = {"error": str(exc)}
                 else:
                     reports.append(report)
-                    payload = {"data": report.data, "summary": report.text}
+                    prefix = f"m{len(reports)}"
+                    available = {f"{prefix}.{key}": value
+                                 for key, value in (report.metrics or {"summary": report.text}).items()}
+                    metrics.update(available)
+                    payload = {"data": report.data, "metrics": available}
                 messages.append({"role": "tool", "tool_call_id": call.id,
                                  "content": json.dumps(payload, ensure_ascii=False, default=str)})
         summaries = list(dict.fromkeys(report.text for report in reports))

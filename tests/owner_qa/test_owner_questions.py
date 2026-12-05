@@ -22,34 +22,44 @@ def use(tool, arguments):
     return Turn(calls=(Call("call-1", tool, json.dumps(arguments)),))
 
 
-@pytest.mark.parametrize(("question", "tool", "arguments", "answer", "key", "value"), [
+@pytest.mark.parametrize(("question", "tool", "arguments", "metric", "key", "value", "expected"), [
     ("какие допработы клиенты отклонили за неделю?", "extra_work", {**WEEK, "status": "declined"},
-     "Клиенты отклонили 1 позицию на 900 ₽.", "count", 1),
+     "summary", "count", 1, "900,00 ₽"),
     ("сколько принесли допработы за ноябрь?", "revenue", {**NOVEMBER, "purpose": "extra"},
-     "Допработы принесли 3 456,78 ₽.", "total_rub", "3456.78"),
+     "reconciliation_total_and_count", "by_time.reconciliation.total_rub", "3456.78", "3456,78 ₽"),
     ("кто не оплатил больше 3 дней?", "unpaid", {"older_than_days": 3},
-     "Борис не оплатил 6 500 ₽ дольше 3 дней.", "count", 1),
+     "debtors_and_link_statuses", "count", 1, "Борис · 6500,00 ₽"),
     ("за что возвращали деньги в этом месяце?", "refunds_by_reason", DECEMBER,
-     "По гарантии вернули 300 ₽.", "total_rub", "300.00"),
+     "summary", "total_rub", "300.00", "Гарантия"),
     ("какой средний чек по диагностике?", "revenue", {**DECEMBER, "purpose": "diagnostics"},
-     "Средний чек по диагностике — 1 900 ₽.", "average_check_rub", "1900.00"),
+     "reconciliation_average_check", "by_time.reconciliation.average_check_rub", "1900.00", "Средний чек: 1900,00 ₽"),
     ("сколько чеков не пробилось?", "get_receipts", DECEMBER,
-     "Отменён 1 чек, ещё 1 в обработке. Всего 2.", "problem_count", 2),
+     "summary", "problem_count", 2, "Отменено: 1, в обработке: 1"),
 ])
-async def test_owner_examples(seed, stub_chat, at, question, tool, arguments, answer, key, value):
-    chat = stub_chat(use(tool, arguments), Turn(answer))
+async def test_owner_examples(seed, stub_chat, at, question, tool, arguments, metric, key, value, expected):
+    metric_id = f"m1.{metric}"
+    chat = stub_chat(use(tool, arguments), Turn(json.dumps({"metrics": [metric_id]})))
     owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
-    assert await owner.answer(101, question, at=at) == answer
+    answer = await owner.answer(101, question, at=at)
     trail, schema = chat.requests[-1]
     assert trail[1]["content"] == question
     assert trail[-1]["tool_call_id"] == "call-1"
-    assert json.loads(trail[-1]["content"])["data"][key] == value
+    result = json.loads(trail[-1]["content"])
+    fact = result["data"]
+    for segment in key.split("."):
+        fact = fact[segment]
+    assert fact == value
+    assert answer == result["metrics"][metric_id]
+    assert expected in answer
     assert tool in {entry["function"]["name"] for entry in schema}
 
 
 @pytest.mark.parametrize("invented", [
     "Выручка 999999 ₽.", "Выручка 3,456 ₽.", "Выручка 3456,78 тыс. ₽.",
     "Допработы дали три тысячи рублей.", "Выросло на 1%.", "Выручка -3456,78 ₽.",
+    '{"metrics":["m1.unknown"]}',
+    '{"metrics":["m1.reconciliation_total_and_count"],"text":"Выручка 1 ₽"}',
+    '{"metrics":["m1.summary","m1.summary"]}', '{"metrics":["m1.summary"],"metrics":["m1.summary"]}',
 ])
 async def test_hallucinated_numbers_use_deterministic_summary(seed, stub_chat, at, invented):
     chat = stub_chat(use("revenue", {**NOVEMBER, "purpose": "extra"}), Turn(invented))
@@ -57,6 +67,15 @@ async def test_hallucinated_numbers_use_deterministic_summary(seed, stub_chat, a
     result = await owner.answer(101, "Выручка", at=at)
     period = Period(date(2026, 11, 1), date(2026, 12, 1))
     assert result == (await seed.analytics.revenue(period, "extra")).text
+
+
+async def test_order_number_cannot_be_reused_as_the_debt_amount(seed, stub_chat, at):
+    invented = f"Долг Бориса — {seed.unpaid_order} ₽."
+    chat = stub_chat(use("unpaid", {"older_than_days": 3}), Turn(invented))
+    answer = await OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat)).answer(101, "Какой долг?", at=at)
+    assert answer == (await seed.analytics.unpaid(3, at)).text
+    assert f"№{seed.unpaid_order}" in answer and "6500,00 ₽" in answer
+    assert invented not in answer
 
 
 @pytest.mark.parametrize("tool", ["create_payment", "create_invoice", "create_refund", "sql"])
@@ -99,9 +118,9 @@ async def test_no_tool_result_and_no_owner_permissions(seed, stub_chat, at):
 
 
 async def test_owner_can_ask_about_scheduled_reminders(seed, stub_chat, at):
-    chat = stub_chat(use("unpaid_reminders", DECEMBER), Turn("В очередь поставлено 1 напоминание клиенту."))
+    chat = stub_chat(use("unpaid_reminders", DECEMBER), Turn('{"metrics":["m1.summary"]}'))
     qa = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
-    assert await qa.answer(101, "Были ли напоминания об оплате?", at=at) == "В очередь поставлено 1 напоминание клиенту."
+    assert "напоминаний клиентам: 1" in await qa.answer(101, "Были ли напоминания об оплате?", at=at)
 
 
 async def test_openai_compatible_adapter_sends_tool_schema_and_redacts_messages(monkeypatch):

@@ -104,11 +104,12 @@ class OwnerTools:
                                "For extra-work revenue use revenue with purpose extra.", ExtraWork, analytics.extra_work),
             "consents": Tool("Recorded approvals and declines by decision date. Excludes inconclusive replies.",
                              Consents, analytics.consents),
-            "unpaid": Tool("Clients with pending payments or invoices strictly older than N days.",
+            "unpaid": Tool("Outstanding order obligations strictly older than N days, with link status separately.",
                            Unpaid, analytics.unpaid),
             "refunds_by_reason": Tool("Completed refunds by reason, period of creation.",
                                       Dates, analytics.refunds_by_reason),
-            "revenue": Tool("Gross successful payments, counts, average check and totals by category or master. "
+            "revenue": Tool("Gross successful payments grouped by provider payment date or reconciliation date. "
+                            "Totals, counts, average check and breakdown by category or master. "
                             "For diagnostics set purpose to diagnostics.", Revenue, analytics.revenue),
             "voice_to_payment_link": Tool("Average seconds and sample count from master voice to sent payment link.",
                                           Dates, analytics.voice_to_payment_link),
