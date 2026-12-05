@@ -1,0 +1,520 @@
+from dataclasses import asdict, dataclass, replace
+from decimal import Decimal
+
+from sqlalchemy import func, select
+
+from master_kassa.bot.texts import money, moneyless
+from master_kassa.db.models import (
+    Approval, AuditLog, Client, ClientLimit, EstimateLine, Notification, PaymentOp, WorkOrder, now,
+)
+from master_kassa.db.repositories import approval_for_event, contact_of, locked_order, notify, order_lines, snapshot
+from master_kassa.domain.estimate import estimate, total_amount
+from master_kassa.domain.money import rub
+from master_kassa.domain.receipt import receipt_for
+from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
+from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
+from master_kassa.rules.consent import HumanAction, from_action, recorded
+from master_kassa.rules.errors import GuardViolation
+from master_kassa.rules.guard import Charge, NON_CANCELED
+
+from .billing import Billing, card_key, schedule_link
+from .orders import FlowError
+
+DRAFT = "extra_draft"
+ANSWER = "extra_answer"
+NOTICE = "extra_work"
+
+
+@dataclass(frozen=True)
+class LimitBalance:
+    grant: Approval | None
+    available: Decimal | None
+
+    def covers(self, amount: Decimal) -> bool:
+        return self.grant is not None and (self.available is None or amount <= self.available)
+
+
+async def limit_balance(session, order, client) -> LimitBalance:
+    limit = await session.get(ClientLimit, order.id)
+    grant = await session.get(Approval, limit.consent_id) if limit else None
+    if (order.status == OrderStatus.CLOSED or not recorded(grant, order, now())
+            or grant.type != ConsentType.CLIENT_LIMIT or grant.purpose != Purpose.EXTRA
+            or grant.actor_tg_id != client.tg_id or grant.amount != limit.amount
+            or limit.unlimited != (grant.details.get("unlimited") is True)):
+        return LimitBalance(None, Decimal("0.00"))
+    if limit.unlimited:
+        return LimitBalance(grant, None)
+    committed = await session.scalar(select(func.coalesce(func.sum(PaymentOp.amount), 0)).where(
+        PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA,
+        PaymentOp.limit_consent_id.is_not(None), PaymentOp.status.in_(NON_CANCELED),
+    ))
+    return LimitBalance(grant, max(Decimal("0.00"), limit.amount - committed))
+
+
+def audit(session, order, reason, *, allowed=True):
+    session.add(AuditLog(work_order_id=order.id, tool=NOTICE, allowed=allowed, reason=reason))
+
+
+def status(draft, state, **details):
+    draft.details = {**draft.details, **details, "state": state}
+
+
+def items_text(lines) -> str:
+    return "\n".join(f"{line.name} · {moneyless(line.quantity)} {line.unit} · {money(line.total)}"
+                     for line in lines)
+
+
+async def tell(session, order, recipient, key, text, *, buttons=(), offer=None):
+    parts = [text[start:start + 3500] for start in range(0, len(text), 3500)]
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        await notify(session, order, recipient, NOTICE, f"{key}:{index}", text=part,
+                     buttons=list(buttons) if last else [], offer=offer if last else None)
+
+
+class ExtraWork:
+    def __init__(self, billing: Billing, classifier: ReplyClassifier, writer: ExplanationWriter):
+        self.orders, self.guard, self.sessions = billing.orders, billing.guard, billing.sessions
+        self.classifier, self.writer = classifier, writer
+
+    async def propose(self, order_id: int, action: HumanAction):
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            if order.status != OrderStatus.IN_PROGRESS:
+                raise FlowError("Допработы можно предложить после начала ремонта.")
+        parsed = await self.orders.parser.parse(action.text, self.orders.catalog)
+        unmatched = [*parsed.unmatched, *(item.source_phrase for item in parsed.items if item.confidence < 0.8)]
+        if unmatched or not parsed.items:
+            return None, [], unmatched
+        try:
+            lines = estimate(self.orders.catalog, [(item.code, item.quantity) for item in parsed.items])
+        except ValueError as exc:
+            raise FlowError(str(exc)) from None
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            if order.status != OrderStatus.IN_PROGRESS:
+                raise FlowError("Допработы можно предложить после начала ремонта.")
+            draft = await approval_for_event(session, order.id, DRAFT, action.event_key)
+            if draft is None:
+                previous = await session.scalars(select(Approval).where(
+                    Approval.work_order_id == order.id, Approval.type == DRAFT,
+                    Approval.details["state"].as_string() == "draft",
+                    Approval.details["parent"].as_integer().is_(None),
+                ))
+                for obsolete in previous:
+                    status(obsolete, "superseded")
+                    for row in await self._rows(session, order, obsolete):
+                        row.status = LineStatus.DECLINED
+                    audit(session, order, "draft_superseded")
+                draft = await self._save_draft(session, order, action, lines, action.text)
+            else:
+                lines = [snapshot(row) for row in await self._rows(session, order, draft)]
+            return draft.id, lines, []
+
+    @staticmethod
+    async def _save_draft(session, order, action, lines, finding, **details):
+        draft = from_action(order, action, DRAFT, Purpose.EXTRA, total_amount(lines),
+                            state="draft", finding=finding, **details)
+        session.add(draft)
+        await session.flush()
+        session.add_all(EstimateLine(work_order_id=order.id, revision=draft.id, kind="extra", **asdict(line))
+                        for line in lines)
+        audit(session, order, "draft_created")
+        return draft
+
+    @staticmethod
+    def _open(order):
+        if order.status == OrderStatus.CLOSED or order.closed_at is not None:
+            raise FlowError("Заказ уже закрыт.")
+
+    @staticmethod
+    async def _get_draft(session, order, draft_id):
+        draft = await session.get(Approval, draft_id)
+        if draft is None or draft.work_order_id != order.id or draft.type != DRAFT:
+            raise FlowError("Смета допработ не найдена.")
+        return draft
+
+    @staticmethod
+    async def _rows(session, order, draft):
+        return await order_lines(session, order.id, EstimateLine.kind == "extra", EstimateLine.revision == draft.id)
+
+    async def confirm(self, order_id: int, draft_id: int, action: HumanAction):
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if draft.details["state"] == "superseded":
+                raise FlowError("Эта смета заменена. Подтвердите последнюю версию.")
+            if draft.details["state"] != "draft":
+                return draft.details["state"]
+            client = await session.get(Client, order.client_id)
+            if client.tg_id is None:
+                raise FlowError("Попросите клиента открыть заказ через Telegram.")
+            rows = await self._rows(session, order, draft)
+            lines = {row.id: snapshot(row) for row in rows}
+            balance = await limit_balance(session, order, client)
+            method = await Billing._method(session, client.id)
+        generated = None
+        if draft.details.get("parent") or method is None or not balance.covers(draft.amount):
+            generated = await self.writer.write(draft.details["finding"], lines, draft.amount, balance.available)
+
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if draft.details["state"] == "superseded":
+                raise FlowError("Эта смета заменена. Подтвердите последнюю версию.")
+            if draft.details["state"] != "draft":
+                return draft.details["state"]
+            client = await session.get(Client, order.client_id)
+            rows = await self._rows(session, order, draft)
+            master = from_action(order, action, ConsentType.MASTER_ESTIMATE, Purpose.EXTRA, draft.amount,
+                                 draft_id=draft.id)
+            session.add(master)
+            await session.flush()
+            status(draft, "awaiting", master_id=master.id)
+            for row in rows:
+                row.approval_id = master.id
+            balance = await limit_balance(session, order, client)
+            method = await Billing._method(session, client.id)
+            if not draft.details.get("parent") and method and balance.covers(draft.amount):
+                grant = balance.grant
+                approval = from_action(
+                    order, self._source_action(grant, f"extra-limit:{draft.id}"),
+                    ConsentType.CLIENT_LIMIT, Purpose.EXTRA, draft.amount,
+                    limit_consent_id=grant.id, master_approval_id=master.id,
+                    payment_method_id=method.payment_method_id, classification="limit",
+                )
+                approval.valid_until = grant.valid_until
+                session.add(approval)
+                await session.flush()
+                self._accept(draft, rows, approval, "card")
+                remaining = ("без ограничения суммы" if balance.available is None else
+                             f"остаток {money(balance.available - draft.amount)}")
+                await tell(session, order, client.tg_id, f"limit:{draft.id}",
+                           f"Нашли: {draft.details['finding'][:700]}. Делаем за {money(draft.amount)} "
+                           f"в рамках вашего лимита ({remaining}).\n{items_text(lines.values())}")
+                await self._ready(session, order, draft)
+                audit(session, order, "covered_by_limit")
+            else:
+                await self._offer(session, order, client, draft, rows, method, generated)
+            return draft.details["state"]
+
+    @staticmethod
+    def _source_action(source, key):
+        return HumanAction(source.actor_tg_id, source.tg_message_id, key, source.raw_text)
+
+    @staticmethod
+    def _accept(draft, rows, approval, mode):
+        for row in rows:
+            if row.status == LineStatus.PROPOSED:
+                row.status = LineStatus.APPROVED
+        status(draft, "approved", consent_id=approval.id, mode=mode)
+
+    async def _offer(self, session, order, client, draft, rows, method, generated=None):
+        version = draft.details.get("offer_version", 0) + 1
+        mode = "card" if method else "link"
+        status(draft, "awaiting", offer_version=version, mode=mode,
+               card=card_key(method) if method else None, last4=method.last4 if method else None)
+        amount = money(draft.amount)
+        explanation = (generated.replace("{{total}}", amount) if generated else
+                       f"Мастер сообщил: {draft.details['finding'][:700]}. Смета допработ — {amount}.")
+        target = f"{draft.id}.{version}"
+        await tell(session, order, client.tg_id, f"offer:{target}",
+                   f"{explanation}\n\n{items_text(snapshot(row) for row in rows)}\n\n"
+                   f"{self._terms(draft)}\nСогласны? Можно ответить своими словами.",
+                   buttons=self.offer_buttons(target), offer=target)
+        audit(session, order, "explanation_generated" if generated else "explanation_template")
+        audit(session, order, f"consent_requested_{mode}")
+
+    @staticmethod
+    def _terms(draft):
+        amount = money(draft.amount)
+        if draft.details.get("done"):
+            return f"Работы уже выполнены. Подтвердите получение ссылки на оплату {amount}."
+        if draft.details["mode"] == "card":
+            last4 = draft.details.get("last4")
+            card = f"карты •{last4}" if last4 else "сохранённой карты"
+            return f"После выполнения спишем {amount} с {card}. Если платёж отменится, пришлём ссылку."
+        return f"После выполнения пришлём ссылку на оплату {amount}."
+
+    @staticmethod
+    def offer_buttons(target):
+        return [("Согласен", "x_yes", target), ("Отказаться", "x_no", target),
+                ("Написать ответ", "x_reply", target)]
+
+    @staticmethod
+    def _check_offer(draft, version):
+        if draft.details["state"] != "awaiting" or draft.details["offer_version"] != version:
+            raise FlowError("Этот запрос уже обработан. Откройте актуальную смету.")
+
+    async def check_reply(self, order_id, draft_id, version, actor):
+        async with self.sessions.begin() as session:
+            order, _ = await self.orders.client_order(session, order_id, actor)
+            self._open(order)
+            self._check_offer(await self._get_draft(session, order, draft_id), version)
+
+    async def find_reply(self, actor, reply_to=None):
+        async with self.sessions() as session:
+            notices = await session.scalars(select(Notification).join(WorkOrder).where(
+                Notification.recipient == actor, Notification.kind == NOTICE, Notification.delivered_at.is_not(None),
+                WorkOrder.business_id == self.orders.business_id, WorkOrder.status != OrderStatus.CLOSED,
+                Notification.data["offer"].as_string().is_not(None),
+            ).order_by(Notification.id.desc()))
+            matches = set()
+            for notice in notices:
+                target = notice.data.get("offer")
+                if not target or (reply_to is not None and reply_to != notice.data.get("message_id")):
+                    continue
+                draft_id, version = map(int, target.split("."))
+                draft = await session.get(Approval, draft_id)
+                if draft.details["state"] == "awaiting" and draft.details["offer_version"] == version:
+                    matches.add((notice.work_order_id, draft_id, version))
+                elif reply_to is not None:
+                    raise FlowError("Этот запрос уже обработан. Ответьте на актуальную смету.")
+            if len(matches) > 1:
+                raise FlowError("У вас несколько запросов. Ответьте на нужное сообщение или нажмите «Написать ответ».")
+            return next(iter(matches), None)
+
+    async def reply(self, order_id, draft_id, version, action, *, choice=None):
+        if choice not in (None, "yes", "no"):
+            raise FlowError("Неизвестный ответ.")
+        classified = None
+        if choice is None:
+            async with self.sessions.begin() as session:
+                order, _ = await self.orders.client_order(session, order_id, action.actor)
+                self._open(order)
+                draft = await self._get_draft(session, order, draft_id)
+                if await approval_for_event(session, order_id, ConsentType.CLIENT_EXTRA, action.event_key):
+                    return "repeated"
+                self._check_offer(draft, version)
+                lines = {row.id: snapshot(row) for row in await self._rows(session, order, draft)}
+            classified = await self.classifier.classify(action.text, lines)
+        label = choice or (classified.label if classified else "unclear")
+        issue = False
+        async with self.sessions.begin() as session:
+            order, client = await self.orders.client_order(session, order_id, action.actor)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if await approval_for_event(session, order_id, ConsentType.CLIENT_EXTRA, action.event_key):
+                return "repeated"
+            self._check_offer(draft, version)
+            rows = await self._rows(session, order, draft)
+            mode = draft.details["mode"]
+            method = await Billing._method(session, client.id) if mode == "card" and label == "yes" else None
+            usable_card = method is not None and card_key(method) == draft.details.get("card")
+            evidence = from_action(
+                order, action, ConsentType.CLIENT_EXTRA, Purpose.EXTRA, draft.amount, draft_id=draft.id,
+                master_approval_id=draft.details["master_id"], classification=label, offer_version=version,
+            )
+            session.add(evidence)
+            await session.flush()
+            if label == "yes" and mode == "card" and not usable_card:
+                await self._offer(session, order, client, draft, rows, None)
+                audit(session, order, "card_conditions_changed")
+                return "reoffered"
+            if label == "yes":
+                evidence.details = {**evidence.details, "mode": mode,
+                                    "payment_method_id": method.payment_method_id if method else None}
+                self._accept(draft, rows, evidence, mode)
+                issue = draft.details.get("done", False)
+                if not issue:
+                    await self._ready(session, order, draft)
+            elif label == "no" and not draft.details.get("done"):
+                status(draft, "declined")
+                for row in rows:
+                    row.status = LineStatus.DECLINED
+                await tell(session, order, order.master_tg_id, f"decline:{evidence.id}",
+                           f"Клиент отказался от допработ на {money(draft.amount)}.\n"
+                           f"{items_text(snapshot(row) for row in rows)}")
+            elif label == "no":
+                status(draft, "payment_declined")
+                await tell(session, order, order.master_tg_id, f"decline:{evidence.id}",
+                           f"Клиент отказался от ссылки на оплату выполненных допработ ({money(draft.amount)}).")
+            elif label == "partial" and not draft.details.get("done"):
+                await self._revise(session, order, draft, rows, evidence, classified.selection)
+            elif label == "question":
+                await tell(session, order, order.master_tg_id, f"question:{evidence.id}",
+                           f"Вопрос клиента по допработам\n{action.text}",
+                           buttons=[("Ответить клиенту", "x_answer", str(evidence.id))])
+            else:
+                target = f"{draft.id}.{version}"
+                await tell(session, order, client.tg_id, f"clarify:{evidence.id}",
+                           f"{items_text(snapshot(row) for row in rows)}\n\n{self._terms(draft)}\n"
+                           "Подтвердите или откажитесь. Для изменения сметы напишите, какие позиции оставить.",
+                           buttons=self.offer_buttons(target), offer=target)
+            audit(session, order, f"client_{label}", allowed=label == "yes")
+        if issue:
+            await self.issue(order_id, draft_id)
+        return label
+
+    async def _revise(self, session, order, draft, rows, evidence, selection):
+        by_id = {item.line_id: item.quantity for item in selection}
+        lines = [replace(snapshot(row), quantity=by_id[row.id], total=rub(row.unit_price * by_id[row.id]))
+                 for row in rows if row.id in by_id]
+        if any(line.total <= 0 for line in lines):
+            raise FlowError("Стоимость оставшейся позиции меньше копейки. Уточните количество.")
+        evidence.details = {**evidence.details, "selection": [
+            {"line_id": item.line_id, "quantity": str(item.quantity)} for item in selection
+        ]}
+        status(draft, "revised")
+        for row in rows:
+            row.status = LineStatus.DECLINED
+        revised = await self._save_draft(
+            session, order, self._source_action(evidence, f"partial:{evidence.id}"), lines,
+            draft.details["finding"], parent=draft.id,
+        )
+        await tell(session, order, order.master_tg_id, f"partial:{revised.id}",
+                   f"Клиент предложил сократить допработы. Подтвердите обновлённую смету "
+                   f"на {money(revised.amount)}.\n{items_text(lines)}",
+                   buttons=[("Подтвердить смету", "x_confirm", str(revised.id))])
+
+    async def check_question(self, order_id, question_id, actor):
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, actor)
+            self._open(order)
+            await self._question(session, order, question_id)
+
+    @staticmethod
+    async def _question(session, order, question_id):
+        question = await session.get(Approval, question_id)
+        if (question is None or question.work_order_id != order.id or question.type != ConsentType.CLIENT_EXTRA
+                or question.details.get("classification") != "question"):
+            raise FlowError("Вопрос не найден.")
+        return question
+
+    async def answer(self, order_id, question_id, action):
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            question = await self._question(session, order, question_id)
+            if await approval_for_event(session, order.id, ANSWER, f"question:{question.id}"):
+                return
+            answer = from_action(order, replace(action, event_key=f"question:{question.id}"), ANSWER,
+                                 Purpose.EXTRA, question.amount, question_id=question.id)
+            session.add(answer)
+            await tell(session, order, question.actor_tg_id, f"answer:{question.id}",
+                       f"Мастер ответил по допработам\n{action.text}")
+            audit(session, order, "question_answered")
+
+    @staticmethod
+    async def _ready(session, order, draft):
+        await tell(session, order, order.master_tg_id, f"ready:{draft.id}",
+                   f"Допработы на {money(draft.amount)} согласованы. "
+                   "Отметьте выполнение, когда они будут готовы.",
+                   buttons=[("Допработы выполнены", "x_done", str(draft.id))])
+
+    async def complete(self, order_id, draft_id, action):
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if draft.details["state"] not in {"approved", "done", "needs_review"}:
+                raise FlowError("Сначала согласуйте текущую смету допработ с клиентом.")
+            if draft.details["state"] == "approved":
+                for row in await self._rows(session, order, draft):
+                    row.status = LineStatus.DONE
+                status(draft, "done", done=True)
+                session.add(from_action(order, action, "extra_completion", Purpose.EXTRA, draft.amount,
+                                        draft_id=draft.id, master_approval_id=draft.details["master_id"]))
+                audit(session, order, "work_completed")
+            elif draft.details["state"] == "needs_review":
+                status(draft, "done")
+        return await self.issue(order_id, draft_id)
+
+    async def issue(self, order_id, draft_id):
+        async with self.sessions.begin() as session:
+            order = await locked_order(session, order_id)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if draft.details["state"] not in {"approved", "done"} or not draft.details.get("done"):
+                return None
+            status(draft, "done")
+            client = await session.get(Client, order.client_id)
+            lines = [snapshot(row) for row in await self._rows(session, order, draft)]
+            command = Charge(order.id, Purpose.EXTRA, draft.details["consent_id"], draft.details["master_id"],
+                             total_amount(lines), receipt_for(lines, contact_of(client), order.tax_system_code),
+                             draft.details["mode"])
+        try:
+            result = await self.guard.create_payment(command)
+        except GuardViolation as exc:
+            if exc.reason not in {"limit", "client"} or command.mode != "card":
+                if exc.reason in {"amount", "receipt", "master", "client", "work", "mode"}:
+                    async with self.sessions.begin() as session:
+                        order = await locked_order(session, order_id)
+                        draft = await self._get_draft(session, order, draft_id)
+                        if draft.details["state"] == "done" and draft.details["consent_id"] == command.approval_id:
+                            status(draft, "needs_review")
+                            await tell(session, order, order.master_tg_id, f"review:{command.approval_id}:{exc.reason}",
+                                       f"Оплата допработ приостановлена. {exc}")
+                            audit(session, order, "payment_needs_review", allowed=False)
+                raise
+            async with self.sessions.begin() as session:
+                order = await locked_order(session, order_id)
+                self._open(order)
+                draft = await self._get_draft(session, order, draft_id)
+                if draft.details["state"] == "done" and draft.details["consent_id"] == command.approval_id:
+                    rows = await self._rows(session, order, draft)
+                    await self._offer(session, order, client, draft, rows, None)
+                    audit(session, order, "card_conditions_changed")
+            return None
+        if self.guard.status_of(result) == OperationStatus.PENDING:
+            async with self.sessions.begin() as session:
+                order = await locked_order(session, order_id)
+                operation = await session.scalar(select(PaymentOp).where(
+                    PaymentOp.work_order_id == order_id, PaymentOp.purpose == Purpose.EXTRA,
+                    PaymentOp.approval_id == command.approval_id,
+                ))
+                await schedule_link(session, order, client, operation)
+        return result
+
+    async def card_canceled(self, session, order, client, draft, operation):
+        source = await session.get(Approval, operation.approval_id)
+        if (order.status == OrderStatus.CLOSED or draft.details["state"] != "done"
+                or draft.details["consent_id"] != operation.approval_id):
+            return
+        source_valid = recorded(source, order, now()) and source.actor_tg_id == client.tg_id
+        if source_valid and source.type == ConsentType.CLIENT_LIMIT:
+            balance = await limit_balance(session, order, client)
+            source_valid = balance.grant is not None and balance.grant.id == operation.limit_consent_id
+        if not source_valid:
+            await self._offer(session, order, client, draft, await self._rows(session, order, draft), None)
+            audit(session, order, "canceled_card_needs_consent")
+            return
+        evidence = from_action(
+            order, self._source_action(source, f"extra-fallback:{operation.id}"), ConsentType.CLIENT_EXTRA,
+            Purpose.EXTRA, operation.amount, mode="link", draft_id=draft.id,
+            master_approval_id=operation.master_approval_id, classification=source.details["classification"],
+            derived_from=source.id, canceled_card_id=operation.id,
+        )
+        evidence.valid_until = source.valid_until
+        session.add(evidence)
+        await session.flush()
+        status(draft, "done", consent_id=evidence.id, mode="link")
+        audit(session, order, "canceled_card_fallback_link")
+
+    async def retry_link(self, order_id, operation_id, action):
+        async with self.sessions.begin() as session:
+            order, _ = await self.orders.client_order(session, order_id, action.actor)
+            self._open(order)
+            operation = await session.get(PaymentOp, operation_id)
+            if (operation is None or operation.work_order_id != order.id or operation.purpose != Purpose.EXTRA
+                    or operation.mode != "link" or operation.status != OperationStatus.CANCELED):
+                raise FlowError("Эту ссылку нельзя перевыпустить.")
+            master = await session.get(Approval, operation.master_approval_id)
+            draft = await self._get_draft(session, order, master.details["draft_id"])
+            if await approval_for_event(session, order.id, ConsentType.CLIENT_EXTRA, action.event_key):
+                return None
+            if draft.details["state"] != "link_canceled" or draft.details["consent_id"] != operation.approval_id:
+                raise FlowError("По этим допработам уже есть более свежий запрос.")
+            evidence = from_action(
+                order, action, ConsentType.CLIENT_EXTRA, Purpose.EXTRA, operation.amount, mode="link",
+                master_approval_id=master.id, draft_id=draft.id, classification="yes", retry_of=operation.id,
+            )
+            session.add(evidence)
+            await session.flush()
+            status(draft, "done", consent_id=evidence.id)
+            audit(session, order, "client_requested_new_link")
+        return await self.issue(order_id, draft.id)

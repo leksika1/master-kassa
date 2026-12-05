@@ -1,0 +1,350 @@
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+
+from master_kassa.bot.extra_work import extra_renderer
+from master_kassa.bot.notifications import Delivery
+from master_kassa.db.models import Approval, AuditLog, Client, EstimateLine, Notification, PaymentOp, WorkOrder, now
+from master_kassa.db.repositories import contact_of, snapshot
+from master_kassa.domain.receipt import receipt_for
+from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
+from master_kassa.llm.parser import EstimateParser
+from master_kassa.rules.errors import GuardViolation
+from master_kassa.rules.guard import Charge
+from master_kassa.services.extra_work import DRAFT, NOTICE, limit_balance
+from master_kassa.services.orders import FlowError
+
+MASTER = 11
+CLIENT = 22
+
+
+async def rows_for(shop, model, *filters):
+    async with shop.sessions() as session:
+        return list(await session.scalars(select(model).where(*filters).order_by(model.id)))
+
+
+async def extra_payments(shop, order):
+    return await rows_for(shop, PaymentOp, PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA)
+
+
+async def remaining(shop, order):
+    async with shop.sessions() as session:
+        current = await session.get(WorkOrder, order.id)
+        client = await session.get(Client, order.client_id)
+        return (await limit_balance(session, current, client)).available
+
+
+async def test_multiple_extra_charges_exact_boundary_and_final_bill(shop):
+    order = await shop.start("3100")
+    assert await remaining(shop, order) == Decimal(3100)
+    draft, outcome = await shop.propose(order, "нормо-час")
+    assert outcome == "approved"
+    assert not await extra_payments(shop, order)
+    notices = await rows_for(shop, Notification, Notification.kind == NOTICE, Notification.recipient == CLIENT)
+    assert "остаток 700 ₽" in notices[0].data["text"]
+    first = await shop.extra.complete(order.id, draft, shop.action())
+    assert first["status"] == "succeeded"
+    assert await remaining(shop, order) == Decimal(700)
+    final_extra, outcome = await shop.propose(order)
+    assert outcome == "approved"
+    await shop.extra.complete(order.id, final_extra, shop.action())
+    assert await remaining(shop, order) == Decimal(0)
+    over, outcome = await shop.propose(order)
+    assert outcome == "awaiting"
+    with pytest.raises(FlowError, match="Сначала согласуйте"):
+        await shop.extra.complete(order.id, over, shop.action())
+    await shop.poller.tick()
+    operations = await extra_payments(shop, order)
+    assert [op.amount for op in operations] == [Decimal(2400), Decimal(700)]
+    assert len({op.approval_id for op in operations}) == 2
+    for operation in operations:
+        payment = shop.fake.payments[operation.payment_id]
+        assert payment["payment_method_id"].startswith("card-")
+        assert operation.status == OperationStatus.SUCCEEDED and operation.receipt_status == "succeeded"
+        assert payment["receipt"]["items"] == operation.receipt["items"]
+        assert len(operation.receipt["items"]) == 1
+        assert operation.receipt["items"][0]["payment_mode"] == "full_payment"
+    assert shop.fake.calls["get_payment"] >= 3
+    assert shop.fake.calls["get_receipts"] >= 3
+    paid = await rows_for(shop, Notification, Notification.kind == "paid_client")
+    assert len([item for item in paid if item.data["purpose"] == Purpose.EXTRA]) == 2
+    await shop.billing.finish_work(order.id, shop.action())
+    final = await rows_for(shop, Notification, Notification.kind == "final_offer")
+    assert final[0].data["amount"] == "2400.00"
+
+
+async def test_voice_transcript_reuses_parser_and_folds_fractional_line(shop):
+    order = await shop.start("10000", unlimited=False)
+    shop.orders.parser = EstimateParser(shop.llm)
+    finding = "Течёт помпа, нужна помпа и антифриз 4,5 литра"
+    shop.llm.responses.append({"items": [
+        {"code": "PUMP", "quantity": 1, "source_phrase": "нужна помпа", "confidence": 0.99},
+        {"code": "COOLANT", "quantity": 4.5, "source_phrase": "антифриз 4,5 литра", "confidence": 0.98},
+    ], "unmatched": []})
+    draft_id, lines, unmatched = await shop.extra.propose(order.id, shop.action(text=finding))
+    assert not unmatched and sum(line.total for line in lines) == Decimal(8050)
+    await shop.extra.confirm(order.id, draft_id, shop.action())
+    payment = await shop.extra.complete(order.id, draft_id, shop.action())
+    items = shop.fake.payments[payment["id"]]["receipt"]["items"]
+    assert [item["quantity"] for item in items] == [1, 1]
+    assert [item["amount"]["value"] for item in items] == ["4900.00", "3150.00"]
+    assert "4,5 л" in items[1]["description"]
+
+
+async def test_partial_reconfirmed_then_question_and_decline_are_auditable(shop):
+    order = await shop.start("0", card=False)
+    draft, outcome = await shop.propose(order, "помпа; антифриз x 5", generated="Заплатите 10 ₽.")
+    assert outcome == "awaiting"
+    offers = await rows_for(shop, Notification, Notification.kind == NOTICE)
+    assert "8 400 ₽" in offers[0].data["text"] and "Заплатите 10 ₽" not in offers[0].data["text"]
+    lines = await rows_for(shop, EstimateLine, EstimateLine.kind == "extra")
+    pump = next(line for line in lines if line.code == "PUMP")
+    shop.llm.responses.append({"label": "partial", "confidence": 0.96,
+                               "selection": [{"line_id": pump.id, "quantity": 1}]})
+    partial = shop.action(CLIENT, "давайте, но без антифриза")
+    assert await shop.extra.reply(order.id, draft, 1, partial) == "partial"
+    assert await shop.extra.reply(order.id, draft, 1, partial) == "repeated"
+    with pytest.raises(FlowError, match="уже обработан"):
+        await shop.extra.reply(order.id, draft, 1, shop.action(CLIENT), choice="yes")
+    original, revised = await rows_for(shop, Approval, Approval.type == DRAFT)
+    assert original.details["state"] == "revised"
+    assert revised.amount == Decimal(4900)
+    shop.llm.responses.append({"text": "Нужно устранить утечку. Стоимость {{total}}."})
+    assert await shop.extra.confirm(order.id, revised.id, shop.action()) == "awaiting"
+    shop.llm.responses.append({"label": "question", "confidence": 0.99, "selection": []})
+    await shop.extra.reply(order.id, revised.id, 1, shop.action(CLIENT, "Что случилось с помпой?"))
+    question = (await rows_for(shop, Approval, Approval.type == ConsentType.CLIENT_EXTRA))[-1]
+    with pytest.raises(FlowError, match="Заказ не найден"):
+        await shop.extra.answer(order.id, question.id, shop.action(CLIENT))
+    await shop.extra.answer(order.id, question.id, shop.action(MASTER, "Насос течёт через уплотнение."))
+    decline = shop.action(CLIENT, "не делайте")
+    shop.llm.responses.append({"label": "no", "confidence": 0.99, "selection": []})
+    assert await shop.extra.reply(order.id, revised.id, 1, decline) == "no"
+    evidence = (await rows_for(shop, Approval, Approval.type == ConsentType.CLIENT_EXTRA))[-1]
+    assert (evidence.amount, evidence.actor_tg_id, evidence.tg_message_id, evidence.raw_text) == (
+        Decimal(4900), CLIENT, decline.message_id, decline.text
+    )
+    assert evidence.created_at and evidence.details["classification"] == "no"
+    assert not await extra_payments(shop, order)
+    assert all(line.status == LineStatus.DECLINED for line in await rows_for(
+        shop, EstimateLine, EstimateLine.kind == "extra",
+    ))
+
+
+async def test_no_card_within_limit_needs_consent_then_link_and_receipt(shop):
+    order = await shop.start("3000", card=False)
+    draft, outcome = await shop.propose(order)
+    assert outcome == "awaiting"
+    shop.llm.responses.append({"label": "yes", "confidence": 0.99, "selection": []})
+    assert await shop.extra.reply(order.id, draft, 1, shop.action(CLIENT, "ок")) == "unclear"
+    assert not await extra_payments(shop, order)
+    assert await shop.extra.reply(order.id, draft, 1, shop.action(CLIENT, "Согласен"), choice="yes") == "yes"
+    assert not await extra_payments(shop, order)
+    result = await shop.extra.complete(order.id, draft, shop.action())
+    payment = shop.fake.payments[result["id"]]
+    assert payment["status"] == "pending" and payment["save_payment_method"] == "optional"
+    assert "payment_method_id" not in payment
+    shop.fake.pay(result["id"])
+    await shop.poller.tick()
+    [operation] = await extra_payments(shop, order)
+    assert operation.receipt_status == "succeeded" and operation.limit_consent_id is None
+    assert await remaining(shop, order) == Decimal(3000)
+
+
+async def test_above_limit_yes_with_card_has_explicit_consent(shop):
+    order = await shop.start("50")
+    draft, outcome = await shop.propose(order)
+    assert outcome == "awaiting"
+    shop.llm.responses.append({"label": "yes", "confidence": 0.99, "selection": []})
+    action = shop.action(CLIENT, "Да, давайте!")
+    assert await shop.extra.reply(order.id, draft, 1, action) == "yes"
+    assert not await extra_payments(shop, order)
+    result = await shop.extra.complete(order.id, draft, shop.action())
+    assert result["status"] == "succeeded"
+    [operation] = await extra_payments(shop, order)
+    [evidence] = await rows_for(shop, Approval, Approval.id == operation.approval_id)
+    assert evidence.raw_text == action.text and evidence.tg_message_id == action.message_id
+    assert evidence.details["classification"] == "yes" and operation.limit_consent_id is None
+
+
+async def test_canceled_card_falls_back_to_one_link_then_manual_retry(shop):
+    order = await shop.start("1000")
+    draft, _ = await shop.propose(order)
+    shop.fake.cancel_next.add("create_payment")
+    card = await shop.extra.complete(order.id, draft, shop.action())
+    assert card["status"] == "canceled"
+    await shop.poller.tick()
+    await shop.poller.tick()
+    canceled, link = await extra_payments(shop, order)
+    assert canceled.status == OperationStatus.CANCELED and link.status == OperationStatus.PENDING
+    assert canceled.mode == "card" and link.mode == "link" and canceled.receipt == link.receipt
+    assert await remaining(shop, order) == Decimal(1000)
+    reasons = {row.reason for row in await rows_for(shop, AuditLog, AuditLog.tool == NOTICE)}
+    assert "canceled_card_fallback_link" in reasons
+    checkout = await rows_for(shop, Notification, Notification.kind == "checkout")
+    assert any(notice.data["operation_id"] == link.id for notice in checkout)
+    shop.fake.cancel(link.payment_id)
+    await shop.poller.tick()
+    await shop.poller.tick()
+    assert len(await extra_payments(shop, order)) == 2
+    replacement = await shop.extra.retry_link(order.id, link.id, shop.action(CLIENT))
+    shop.fake.pay(replacement["id"], save_card=False)
+    await shop.poller.tick()
+    assert (await extra_payments(shop, order))[-1].receipt_status == "succeeded"
+    with pytest.raises(FlowError, match="более свежий"):
+        await shop.extra.retry_link(order.id, link.id, shop.action(CLIENT))
+
+
+async def test_unknown_payment_never_falls_back(shop):
+    order = await shop.start("1000")
+    draft, _ = await shop.propose(order)
+    shop.fake.fail_next.add("create_payment")
+    with pytest.raises(GuardViolation, match="Нужна сверка"):
+        await shop.extra.complete(order.id, draft, shop.action())
+    await shop.poller.tick()
+    await shop.poller.tick()
+    [operation] = await extra_payments(shop, order)
+    assert operation.status == OperationStatus.UNKNOWN
+    assert await remaining(shop, order) == Decimal(300)
+    escalations = await rows_for(shop, Notification, Notification.kind == "provider_unknown")
+    assert len(escalations) == 1
+    assert shop.fake.calls["create_payment"] == 2  # Diagnostics and one extra attempt.
+
+
+async def test_limit_rechecked_at_completion_when_other_extra_consumed_it(shop):
+    order = await shop.start("900")
+    first, first_status = await shop.propose(order)
+    second, second_status = await shop.propose(order, "антифриз x 1")
+    assert first_status == second_status == "approved"
+    await shop.extra.complete(order.id, first, shop.action())
+    assert await shop.extra.complete(order.id, second, shop.action()) is None
+    assert len(await extra_payments(shop, order)) == 1
+    await shop.extra.reply(order.id, second, 1, shop.action(CLIENT), choice="yes")
+    assert [op.mode for op in await extra_payments(shop, order)] == ["card", "link"]
+
+
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("missing", "client"), ("other_amount", "limit"), ("expired", "client"), ("second_consent", "active"),
+])
+async def test_guard_denies_missing_wrong_expired_and_duplicate_consent(shop, scenario, reason):
+    order = await shop.start("10000")
+    draft_id, _ = await shop.propose(order)
+    await shop.extra.complete(order.id, draft_id, shop.action())
+    async with shop.sessions.begin() as session:
+        draft = await session.get(Approval, draft_id)
+        source = await session.get(Approval, draft.details["consent_id"])
+        client = await session.get(Client, order.client_id)
+        lines = [snapshot(line) for line in await shop.extra._rows(session, order, draft)]
+        if scenario != "missing":
+            alternate = Approval(
+                work_order_id=order.id, type=source.type, purpose=source.purpose,
+                event_key="other", raw_text=source.raw_text, tg_message_id=source.tg_message_id,
+                actor_tg_id=source.actor_tg_id, details=source.details,
+                amount=source.amount + (1 if scenario == "other_amount" else 0),
+                valid_until=now() - timedelta(seconds=1) if scenario == "expired" else None,
+            )
+            session.add(alternate)
+            await session.flush()
+        command = Charge(order.id, Purpose.EXTRA, 9999 if scenario == "missing" else alternate.id,
+                         draft.details["master_id"], draft.amount,
+                         receipt_for(lines, contact_of(client), order.tax_system_code), "card")
+    with pytest.raises(GuardViolation) as error:
+        await shop.extra.guard.create_payment(command)
+    assert error.value.reason == reason
+    assert len(await extra_payments(shop, order)) == 1
+    assert shop.fake.calls["create_payment"] == 2
+    denied = await rows_for(shop, AuditLog, AuditLog.allowed.is_(False))
+    assert denied[-1].reason == reason
+    original = replace(command, approval_id=source.id)
+    first = await shop.extra.guard.create_payment(original)
+    assert first == await shop.extra.guard.create_payment(original)
+    assert shop.fake.calls["create_payment"] == 2
+
+
+async def test_closed_order_and_unlimited_limit(shop):
+    order = await shop.start("0", unlimited=True)
+    draft, outcome = await shop.propose(order, "помпа")
+    assert outcome == "approved" and await remaining(shop, order) is None
+    async with shop.sessions.begin() as session:
+        current = await session.get(WorkOrder, order.id)
+        current.status = OrderStatus.PAID
+    await shop.orders.close(order.id, MASTER)
+    assert await remaining(shop, order) == 0
+    with pytest.raises(FlowError, match="закрыт"):
+        await shop.extra.complete(order.id, draft, shop.action())
+
+
+async def test_bot_delivery_records_reply_target_and_buttons(shop):
+    order = await shop.start(None, card=False)
+    draft, _ = await shop.propose(order)
+
+    class Telegram:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, recipient, text, reply_markup=None):
+            self.messages.append((recipient, text, reply_markup))
+            return SimpleNamespace(message_id=len(self.messages))
+
+    bot = Telegram()
+    await Delivery(shop.sessions, shop.orders.business_id, bot, fake=True, renderer=extra_renderer).tick()
+    [offer] = await rows_for(shop, Notification, Notification.kind == NOTICE)
+    assert await shop.extra.find_reply(CLIENT, reply_to=offer.data["message_id"]) == (order.id, draft, 1)
+    recipient, text, keyboard = bot.messages[offer.data["message_id"] - 1]
+    assert recipient == CLIENT and "700 ₽" in text
+    assert keyboard.inline_keyboard[0][0].callback_data == f"mk:x_yes:{order.id}:{draft}.1"
+    assert await shop.extra.find_reply(MASTER, reply_to=offer.data["message_id"]) is None
+
+
+async def test_pending_and_canceled_receipt_reported_without_second_charge(shop):
+    order = await shop.start("1000")
+    draft, _ = await shop.propose(order)
+    result = await shop.extra.complete(order.id, draft, shop.action())
+    receipt = next(receipt for receipt in shop.fake.receipts.values() if receipt["payment_id"] == result["id"])
+    receipt["status"] = "pending"
+    await shop.poller.tick()
+    await shop.poller.tick()
+    [operation] = await extra_payments(shop, order)
+    assert operation.status == OperationStatus.SUCCEEDED and operation.receipt_status == "pending"
+    receipt["status"] = "canceled"
+    await shop.poller.tick()
+    await shop.poller.tick()
+    [operation] = await extra_payments(shop, order)
+    assert operation.receipt_status == "canceled"
+    notices = await rows_for(shop, Notification, Notification.kind == NOTICE, Notification.recipient == CLIENT)
+    receipt_notices = [notice.data["text"] for notice in notices if ":extra-receipt:" in notice.key]
+    assert len(receipt_notices) == 2
+    assert "Проверяем регистрацию чека" in receipt_notices[0]
+    assert "ошибке регистрации чека" in receipt_notices[1]
+    assert all("Антифриз" in text for text in receipt_notices)
+    assert shop.fake.calls["create_payment"] == 2
+
+
+async def test_pending_card_retains_limit_and_only_confirmed_cancel_falls_back(shop):
+    order = await shop.start("1000")
+    draft, _ = await shop.propose(order)
+    result = await shop.extra.complete(order.id, draft, shop.action())
+    shop.fake.payments[result["id"]]["status"] = "pending"
+    await shop.poller.tick()
+    assert await remaining(shop, order) == Decimal(300)
+    [operation] = await extra_payments(shop, order)
+    assert operation.status == OperationStatus.PENDING
+    shop.fake.cancel(result["id"])
+    await shop.poller.tick()
+    assert [op.mode for op in await extra_payments(shop, order)] == ["card", "link"]
+
+
+async def test_correcting_an_unconfirmed_draft_invalidates_old_confirmation(shop):
+    order = await shop.start("1000")
+    original, _, _ = await shop.extra.propose(order.id, shop.action(text="антифриз x 1"))
+    replacement, _, _ = await shop.extra.propose(order.id, shop.action(text="антифриз x 0,5"))
+    with pytest.raises(FlowError, match="заменена"):
+        await shop.extra.confirm(order.id, original, shop.action())
+    assert await shop.extra.confirm(order.id, replacement, shop.action()) == "approved"
+    await shop.extra.complete(order.id, replacement, shop.action())
+    [payment] = await extra_payments(shop, order)
+    assert payment.amount == Decimal(350)

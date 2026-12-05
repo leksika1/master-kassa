@@ -1,0 +1,95 @@
+import logging
+
+from sqlalchemy import select
+
+from master_kassa.bot.texts import money
+from master_kassa.db.models import Approval, Client, PaymentOp, WorkOrder
+from master_kassa.db.repositories import locked_order, notify, snapshot
+from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
+from master_kassa.rules.errors import GuardViolation
+from master_kassa.rules.guard import RulesGuard
+from master_kassa.workers.poller import Poller
+
+from .extra_work import DRAFT, audit, items_text, status, tell
+from .orders import FlowError
+
+logger = logging.getLogger(__name__)
+
+
+class ExtraWorkGuard(RulesGuard):
+    async def _reserve_charge(self, session, order, command):
+        operation, arguments = await super()._reserve_charge(session, order, command)
+        if command.purpose == Purpose.EXTRA and command.mode == "link":
+            arguments["save_payment_method"] = "optional"
+        return operation, arguments
+
+
+class ExtraWorkPoller(Poller):
+    def __init__(self, extra, business_id, **kwargs):
+        super().__init__(extra.sessions, extra.guard, business_id, **kwargs)
+        self.extra = extra
+
+    async def tick(self):
+        await super().tick()
+        # A recorded completion or fallback can survive a restart before the payment is reserved.
+        async with self.sessions() as session:
+            drafts = (await session.execute(select(Approval.work_order_id, Approval.id).join(WorkOrder).where(
+                WorkOrder.business_id == self.business_id, WorkOrder.status != OrderStatus.CLOSED,
+                Approval.type == DRAFT, Approval.details["state"].as_string() == "done",
+                ~select(PaymentOp.id).where(
+                    PaymentOp.work_order_id == Approval.work_order_id, PaymentOp.purpose == Purpose.EXTRA,
+                    PaymentOp.approval_id == Approval.details["consent_id"].as_integer(),
+                ).exists(),
+            ))).all()
+        for order_id, draft_id in drafts:
+            try:
+                await self.extra.issue(order_id, draft_id)
+            except (GuardViolation, FlowError, ValueError) as exc:
+                logger.warning("extra_payment_waiting draft_id=%s type=%s", draft_id, type(exc).__name__)
+
+    async def _payment_failed(self, session, order, client, operation):
+        if operation.purpose != Purpose.EXTRA:
+            return await super()._payment_failed(session, order, client, operation)
+        master = await session.get(Approval, operation.master_approval_id)
+        if master is None or "draft_id" not in master.details:
+            return await super()._payment_failed(session, order, client, operation)
+        draft = await self.extra._get_draft(session, order, master.details["draft_id"])
+        if operation.mode == "card":
+            await self.extra.card_canceled(session, order, client, draft, operation)
+            if draft.details["mode"] == "link" and draft.details["state"] == "done":
+                await tell(session, order, client.tg_id, f"canceled-card:{operation.id}",
+                           "Списание за допработы отменено. Пришлём ссылку на оплату.")
+        elif order.status != OrderStatus.CLOSED and draft.details["consent_id"] == operation.approval_id:
+            status(draft, "link_canceled")
+            await tell(session, order, client.tg_id, f"canceled-link:{operation.id}",
+                       f"Ссылка на оплату допработ ({money(operation.amount)}) больше не действует.",
+                       buttons=[("Получить новую ссылку", "x_retry", str(operation.id))])
+            audit(session, order, "canceled_link_waiting_for_client")
+        await tell(session, order, order.master_tg_id, f"canceled:{operation.id}",
+                   f"ЮKassa отменила платёж за допработы на {money(operation.amount)}.")
+
+    async def _apply_payment(self, observed, payment_status, payment_id, payment, receipt):
+        await super()._apply_payment(observed, payment_status, payment_id, payment, receipt)
+        if (observed.purpose == Purpose.EXTRA and observed.mode == "link" and observed.reconciled_at is None
+                and payment_status == OperationStatus.SUCCEEDED and payment):
+            async with self.sessions.begin() as session:
+                order = await locked_order(session, observed.work_order_id)
+                client = await session.get(Client, order.client_id)
+                await self._save_card(session, client, payment)
+
+    async def _receipt_notices(self, session, order, client, operation, receipt):
+        if operation.purpose != Purpose.EXTRA or operation.receipt_status == "succeeded":
+            return await super()._receipt_notices(session, order, client, operation, receipt)
+        master = await session.get(Approval, operation.master_approval_id)
+        if master is None or "draft_id" not in master.details:
+            return await super()._receipt_notices(session, order, client, operation, receipt)
+        draft = await self.extra._get_draft(session, order, master.details["draft_id"])
+        receipt_status = operation.receipt_status or "pending"
+        message = ("Проверяем регистрацию чека." if receipt_status == "pending" else
+                   "ЮKassa сообщила об ошибке регистрации чека.")
+        rows = await self.extra._rows(session, order, draft)
+        await tell(session, order, client.tg_id, f"extra-receipt:{operation.id}:{receipt_status}",
+                   f"Допработы оплачены. {message}\n{items_text(snapshot(row) for row in rows)}")
+        if receipt_status == "canceled":
+            await notify(session, order, order.master_tg_id, "receipt_failed", str(operation.id),
+                         purpose=operation.purpose, amount=str(operation.amount))

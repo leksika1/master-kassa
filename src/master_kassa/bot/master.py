@@ -114,6 +114,8 @@ async def master_action(callback: CallbackQuery, callback_data: Action, state: F
         }
         option = buttons.get(order.status)
         markup = keyboard([button(option[0], option[1], order.id)]) if option else None
+        if order.status == OrderStatus.IN_PROGRESS:
+            markup = keyboard(*markup.inline_keyboard, [button("Предложить допработы", "x_new", order.id)])
         await message.answer(f"Заказ №{order.id} · {LABELS.get(order.status, 'закрыт')}", reply_markup=markup)
     elif verb == "diag":
         result = await runtime.billing.diagnostics_ready(order_id, action_of(callback, "Диагностика готова"))
@@ -139,7 +141,9 @@ async def master_action(callback: CallbackQuery, callback_data: Action, state: F
         await message.answer("Смета подтверждена.", reply_markup=keyboard([button("Начать работы", "begin", order_id)]))
     elif verb == "begin":
         await runtime.orders.begin_work(order_id, actor)
-        await message.answer("Работы начаты.", reply_markup=keyboard([button("Работы готовы", "done", order_id)]))
+        await message.answer("Работы начаты.", reply_markup=keyboard(
+            [button("Предложить допработы", "x_new", order_id)], [button("Работы готовы", "done", order_id)],
+        ))
     elif verb == "done":
         await runtime.billing.finish_work(order_id, action_of(callback, "Работы готовы"))
         await message.answer("Работы завершены. Клиенту предложена оплата.")
