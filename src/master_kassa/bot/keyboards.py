@@ -16,10 +16,11 @@ def keyboard(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(row) for row in rows])
 
 
-def limit_keyboard(order_id: int):
+def limit_keyboard(order_id: int, version: int = 0):
     return keyboard(
-        [button(f"{amount:,} ₽".replace(",", " "), "lim", order_id, str(amount))
+        [button(f"{amount:,} ₽".replace(",", " "), "lim", order_id, f"{version}.{amount}")
          for amount in (1000, 3000, 5000)],
-        [button("Своя сумма", "lim", order_id, "custom"), button("Без лимита", "lim", order_id, "unlimited")],
-        [button("Только с согласованием", "lim", order_id, "0")],
+        [button("Своя сумма", "lim", order_id, f"{version}.custom"),
+         button("Без лимита", "lim", order_id, f"{version}.unlimited")],
+        [button("Только с согласованием", "lim", order_id, f"{version}.0")],
     )

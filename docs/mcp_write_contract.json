@@ -1,0 +1,245 @@
+{
+  "$defs": {
+    "amount": {
+      "type": "object",
+      "required": [
+        "currency",
+        "value"
+      ],
+      "properties": {
+        "currency": {
+          "const": "RUB"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]{2}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "required": [
+        "customer",
+        "items",
+        "internet",
+        "tax_system_code"
+      ],
+      "properties": {
+        "customer": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "phone": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 15
+            },
+            "email": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 254
+            }
+          },
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "phone"
+              ]
+            },
+            {
+              "required": [
+                "email"
+              ]
+            }
+          ]
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": [
+              "amount",
+              "description",
+              "quantity",
+              "measure",
+              "vat_code",
+              "payment_mode",
+              "payment_subject"
+            ],
+            "properties": {
+              "amount": {
+                "$ref": "#/$defs/amount"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "quantity": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "measure": {
+                "const": "piece"
+              },
+              "vat_code": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 12
+              },
+              "payment_mode": {
+                "const": "full_payment"
+              },
+              "payment_subject": {
+                "enum": [
+                  "service",
+                  "commodity"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "internet": {
+          "const": true
+        },
+        "tax_system_code": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "tools": [
+    {
+      "name": "create_payment",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "amount",
+          "receipt"
+        ],
+        "properties": {
+          "amount": {
+            "$ref": "#/$defs/amount"
+          },
+          "receipt": {
+            "$ref": "#/$defs/receipt"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "save_payment_method": {
+            "enum": [
+              "required",
+              "optional",
+              "none"
+            ]
+          },
+          "payment_method_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_invoice",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "amount",
+          "receipt",
+          "cart",
+          "expires_at"
+        ],
+        "properties": {
+          "amount": {
+            "$ref": "#/$defs/amount"
+          },
+          "receipt": {
+            "$ref": "#/$defs/receipt"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cart": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "required": [
+                "description",
+                "price",
+                "quantity"
+              ],
+              "properties": {
+                "description": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "price": {
+                  "$ref": "#/$defs/amount"
+                },
+                "quantity": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_refund",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "amount",
+          "receipt",
+          "payment_id"
+        ],
+        "properties": {
+          "amount": {
+            "$ref": "#/$defs/amount"
+          },
+          "receipt": {
+            "$ref": "#/$defs/receipt"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "payment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

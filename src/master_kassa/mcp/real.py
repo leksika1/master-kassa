@@ -32,12 +32,13 @@ class YooKassaMCP:
         headers = {"Authorization": f"Bearer {self._token.get_secret_value()}"}
         transports = (self._preferred, "sse" if self._preferred == "http" else "http")
         for transport in transports:
-            async with AsyncExitStack() as stack:
-                try:
+            initialized = False
+            try:
+                async with AsyncExitStack() as stack:
                     async with asyncio.timeout(self.timeout):
                         if transport == "http":
                             http = await stack.enter_async_context(
-                                httpx.AsyncClient(headers=headers, timeout=self.timeout, follow_redirects=False)
+                                self._sse_http(headers=headers, timeout=self.timeout)
                             )
                             reader, writer, _ = await stack.enter_async_context(
                                 streamable_http_client(ENDPOINT, http_client=http)
@@ -51,11 +52,13 @@ class YooKassaMCP:
                             reader, writer, read_timeout_seconds=timedelta(seconds=self.timeout)
                         ))
                         await session.initialize()
-                except Exception:
-                    continue
-                self._preferred = transport
-                yield session
-                return
+                    initialized = True
+                    self._preferred = transport
+                    yield session
+                    return
+            except Exception:
+                if initialized:
+                    raise
         raise MCPError("MCP transport unavailable")
 
     @staticmethod

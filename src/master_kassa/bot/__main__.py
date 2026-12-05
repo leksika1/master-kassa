@@ -11,6 +11,7 @@ from master_kassa.config import Settings
 from master_kassa.db.session import connect
 from master_kassa.llm.client import ChatCompletions
 from master_kassa.llm.parser import EstimateParseError, EstimateParser
+from master_kassa.mcp.arguments import ToolArguments
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.rules.errors import GuardViolation
@@ -32,6 +33,7 @@ class Runtime:
     billing: Billing
     stt: SpeechToText
     fake: FakeYooKassaMCP | None
+    poller: Poller | None = None
 
 
 async def errors(event: ErrorEvent):
@@ -68,7 +70,7 @@ async def main():
         raise SystemExit("Укажите STT_API_KEY для STT_MODE=api.")
 
     catalog = load_catalog(settings.codifier_path)
-    engine, sessions = connect(settings.database_url.get_secret_value())
+    engine, sessions = connect(settings.database_connection_url)
     async with AsyncExitStack() as exit_stack:
         exit_stack.push_async_callback(engine.dispose)
         fake = FakeYooKassaMCP() if settings.mcp_mode == "fake" else None
@@ -93,17 +95,17 @@ async def main():
         profile = await bot.me()
         return_url = (settings.payment_return_url if settings.payment_return_url != "https://t.me/"
                       else f"https://t.me/{profile.username}")
-        guard = RulesGuard(sessions, transport, return_url)
+        guard = RulesGuard(sessions, transport, return_url, tool_arguments=ToolArguments(settings.mcp_tools_schema))
         business = await bootstrap(sessions, settings, catalog)
         orders = Orders(sessions, business.id, catalog, EstimateParser(chat))
-        runtime = Runtime(orders, Billing(orders, guard), stt, fake)
+        poller = Poller(sessions, guard, business.id, interval=settings.poll_seconds,
+                        reminder_hours=settings.reminder_hours)
+        runtime = Runtime(orders, Billing(orders, guard), stt, fake, poller)
         dp = Dispatcher(runtime=runtime)
         dp.message.filter(F.chat.type == "private", F.from_user)
         dp.callback_query.filter(F.message.chat.type == "private")
         dp.errors.register(errors)
         dp.include_routers(client.router, master.router, owner.router)
-        poller = Poller(sessions, guard, business.id, interval=settings.poll_seconds,
-                        reminder_hours=settings.reminder_hours)
         tasks = [asyncio.create_task(poller.run()),
                  asyncio.create_task(Delivery(sessions, business.id, bot, fake=fake is not None).run())]
         try:

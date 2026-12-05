@@ -35,6 +35,7 @@ async def test_structured_data_keeps_currency_out_of_model(core_catalog):
 @pytest.mark.parametrize("changes", [
     {"code": "MADE_UP"}, {"code": "DIAG"}, {"quantity": -1}, {"quantity": 0}, {"quantity": True},
     {"confidence": 1.1}, {"source_phrase": "придумано"}, {"price": 0}, {"amount": 1},
+    {"source_phrase": "..."}, {"source_phrase": "мас"}, {"source_phrase": "сло"},
 ])
 async def test_invalid_llm_items_rejected(core_catalog, changes):
     with pytest.raises(EstimateParseError):

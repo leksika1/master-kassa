@@ -13,6 +13,7 @@ from master_kassa.domain.estimate import estimate, total_amount
 from master_kassa.domain.money import amount_json
 from master_kassa.domain.receipt import receipt_for
 from master_kassa.domain.states import ConsentType, LineStatus, Purpose
+from master_kassa.mcp.arguments import matches_operation
 from master_kassa.rules.consent import from_action
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import Charge, Refund
@@ -44,7 +45,7 @@ async def test_payment_commit_before_mcp_and_concurrent_duplicate(core_db, ready
         async with core_db.sessions() as session:
             operation = await session.scalar(select(PaymentOp))
             assert operation.status == "reserved"
-            assert operation.idempotency_key == args["metadata"]["operation_key"]
+            assert matches_operation(args, operation.idempotency_key)
         reservations.set()
         await release.wait()
         return await real_request(tool, args)

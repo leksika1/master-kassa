@@ -17,6 +17,8 @@ from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.money import amount_json, parse_amount
 from master_kassa.domain.receipt import cart_for, check_receipt, receipt_for
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
+from master_kassa.mcp.arguments import ToolArguments, operation_reference
+from master_kassa.mcp.responses import invoice_payment_id, money_object, object_id, page_object
 from master_kassa.mcp.types import (
     DateFilters, MCPError, MCPTransport, MoneyResult, Page, PaymentFilters, ReadTool, RefundFilters,
     WriteTool,
@@ -57,10 +59,12 @@ class Refund:
 
 
 class RulesGuard:
-    def __init__(self, sessions: Sessions, transport: MCPTransport, return_url: str = "https://t.me/"):
+    def __init__(self, sessions: Sessions, transport: MCPTransport, return_url: str = "https://t.me/",
+                 *, tool_arguments: ToolArguments | None = None):
         self.sessions = sessions
         self._transport = transport
         self.return_url = return_url
+        self.tool_arguments = tool_arguments or ToolArguments()
 
     @staticmethod
     def _audit(session, tool, order_id, allowed, reason):
@@ -72,7 +76,14 @@ class RulesGuard:
         else:
             async with self.sessions.begin() as journal:
                 self._audit(journal, tool, order_id, True, "read")
-        return await self._transport.request(tool, arguments)
+        result = await self._transport.request(tool, arguments)
+        if tool in {"get_payment", "get_invoice"}:
+            money_object(result)
+            if tool == "get_invoice":
+                invoice_payment_id(result)
+        elif tool in {"get_payments_list", "get_receipts"}:
+            page_object(result)
+        return result
 
     async def get_payment(self, payment_id: str, *, order_id: int | None = None) -> MoneyResult:
         return await self._read("get_payment", {"id": payment_id}, order_id)
@@ -150,20 +161,40 @@ class RulesGuard:
         if arguments is None:
             return await self._stored_result(model, op.id, op.result, op.status)
 
+        raw = None
         try:
-            result = await self._transport.request(tool, arguments)
-            result = self._result(tool, result, op.amount, op.mode if isinstance(op, PaymentOp) else None)
+            raw = await self._transport.request(tool, arguments)
+            result = self._result(tool, raw, op.amount, op.mode if isinstance(op, PaymentOp) else None)
             if isinstance(op, RefundOp) and result.get("payment_id") != arguments["payment_id"]:
                 raise MCPError("Unexpected refund payment")
         except MCPError:
             async with self.sessions.begin() as session:
+                if isinstance(op, PaymentOp):
+                    await locked_order(session, command.order_id)
                 current = await session.get(model, op.id, with_for_update=True)
-                current.status = OperationStatus.UNKNOWN
+                if current.status == OperationStatus.RESERVED:
+                    current.status = OperationStatus.UNKNOWN
+                    if isinstance(current, PaymentOp) and isinstance(raw, dict):
+                        try:
+                            identifier = object_id(raw.get("id"))
+                        except MCPError:
+                            pass
+                        else:
+                            if tool == "create_invoice":
+                                current.invoice_id = identifier
+                            else:
+                                current.payment_id = identifier
                 self._audit(session, tool, command.order_id, False, "provider_unknown")
             raise GuardViolation("unknown") from None
 
         async with self.sessions.begin() as session:
+            if isinstance(op, PaymentOp):
+                await locked_order(session, command.order_id)
             current = await session.get(model, op.id, with_for_update=True)
+            if isinstance(current, PaymentOp) and current.status != OperationStatus.RESERVED:
+                if current.result is None:
+                    raise GuardViolation("unknown")
+                return current.result
             current.result = result
             if isinstance(current, RefundOp):
                 current.refund_id = result["id"]
@@ -252,11 +283,12 @@ class RulesGuard:
             raise GuardViolation("active")
 
         key = str(uuid4())
+        description = f"Заказ №{order.id} · " + {
+            Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы",
+        }[command.purpose]
         arguments = {
             "amount": amount_json(command.amount), "receipt": command.receipt,
-            "description": f"Заказ №{order.id} · " + {
-                Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы",
-            }[command.purpose],
+            "description": description + operation_reference(key),
             "metadata": {"operation_key": key, "work_order_id": str(order.id)},
         }
         if command.mode == "invoice":
@@ -275,11 +307,12 @@ class RulesGuard:
                 arguments["confirmation"] = {"type": "redirect", "return_url": self.return_url}
                 if command.purpose == Purpose.DIAGNOSTICS:
                     arguments["save_payment_method"] = "optional"
+        tool = "create_invoice" if command.mode == "invoice" else "create_payment"
         return PaymentOp(
             work_order_id=order.id, purpose=command.purpose, approval_id=consent.id,
             master_approval_id=master.id, amount=command.amount, receipt=command.receipt,
             limit_consent_id=limit_consent_id, mode=command.mode, idempotency_key=key,
-        ), arguments
+        ), self.tool_arguments.build(tool, arguments)
 
     @staticmethod
     async def _completed_receipt(session, order, client, command, master):
@@ -414,8 +447,7 @@ class RulesGuard:
     @classmethod
     def _result(cls, tool: WriteTool, raw: dict, expected: Decimal, mode: str | None) -> MoneyResult:
         try:
-            if not isinstance(raw["id"], str) or not 1 <= len(raw["id"]) <= 128:
-                raise ValueError("Invalid ID")
+            object_id(raw.get("id") if isinstance(raw, dict) else None)
             if parse_amount(raw["amount"]) != expected:
                 raise ValueError("Invalid provider amount")
             status = cls.status_of(raw)

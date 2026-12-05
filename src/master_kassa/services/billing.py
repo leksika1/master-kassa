@@ -19,12 +19,23 @@ from .orders import FlowError, Orders
 async def schedule_link(session, order, client, operation) -> None:
     url = RulesGuard.checkout_url(operation.result or {})
     if url and operation.status == OperationStatus.PENDING:
+        limit = await session.get(ClientLimit, order.id) if operation.purpose == Purpose.DIAGNOSTICS else None
         await notify(session, order, client.tg_id, "checkout", str(operation.id),
-                     url=url, operation_id=operation.id, purpose=operation.purpose, amount=str(operation.amount))
+                     url=url, operation_id=operation.id, purpose=operation.purpose, amount=str(operation.amount),
+                     limit_version=limit.consent_id if limit else 0)
 
 
 def card_key(method) -> str:
     return sha256(method.payment_method_id.encode()).hexdigest()[:16]
+
+
+class LimitOutdated(FlowError):
+    pass
+
+
+def _ensure_limit_editable(order):
+    if order.status in {OrderStatus.DONE, OrderStatus.PAID, OrderStatus.CLOSED}:
+        raise FlowError("Для этого заказа лимит больше нельзя изменить.")
 
 
 class Billing:
@@ -73,20 +84,30 @@ class Billing:
             return await self._issue(order_id, Purpose.DIAGNOSTICS, consent.id, "link")
         return None
 
-    async def set_limit(self, order_id: int, action: HumanAction, amount: Decimal, *, unlimited: bool = False):
+    async def limit_version(self, order_id: int, actor: int) -> int:
+        async with self.sessions.begin() as session:
+            order, _ = await self.orders.client_order(session, order_id, actor)
+            _ensure_limit_editable(order)
+            limit = await session.get(ClientLimit, order.id)
+            return limit.consent_id if limit else 0
+
+    async def set_limit(self, order_id: int, action: HumanAction, amount: Decimal, *,
+                        unlimited: bool = False, expected_version: int | None = None):
         if not amount.is_finite() or not 0 <= amount <= MAX_AMOUNT or amount != rub(amount) or unlimited and amount:
             raise FlowError("Введите неотрицательную сумму с точностью до копеек.")
         async with self.sessions.begin() as session:
             order, _ = await self.orders.client_order(session, order_id, action.actor)
-            if order.status in {OrderStatus.DONE, OrderStatus.PAID, OrderStatus.CLOSED}:
-                raise FlowError("Для этого заказа лимит больше нельзя изменить.")
+            _ensure_limit_editable(order)
             if await approval_for_event(session, order.id, ConsentType.CLIENT_LIMIT, action.event_key):
                 return
+            limit = await session.get(ClientLimit, order.id)
+            actual_version = limit.consent_id if limit else 0
+            if expected_version is not None and actual_version != expected_version:
+                raise LimitOutdated("Настройки лимита уже изменились. Используйте новые кнопки.")
             grant = from_action(order, action, ConsentType.CLIENT_LIMIT, Purpose.EXTRA, amount,
                                 unlimited=unlimited)
             session.add(grant)
             await session.flush()
-            limit = await session.get(ClientLimit, order.id)
             if limit is None:
                 limit = ClientLimit(work_order_id=order.id)
                 session.add(limit)
@@ -108,8 +129,6 @@ class Billing:
                 return None
             client = await session.get(Client, order.client_id)
             method = await self._method(session, client.id)
-            if method is not None and method.last4 is None:
-                method = None
             total = total_amount([snapshot(row) for row in lines])
             consent = await self._latest_client_consent(session, order, Purpose.FINAL, standing=True)
             if method is not None or consent is None:

@@ -80,10 +80,12 @@ class EstimateParser:
                 raw = await self.client.complete(SYSTEM_PROMPT, request, SCHEMA)
                 result = ParsedEstimate.model_validate(json.loads(raw, parse_float=Decimal))
             allowed = catalog.by_code
+            normalized_transcript = f" {normalize(transcript)} "
             for item in result.items:
                 if item.code not in allowed or allowed[item.code].diagnostics:
                     raise ValueError("Unknown or unavailable catalog code")
-                if normalize(item.source_phrase) not in normalize(transcript):
+                phrase = normalize(item.source_phrase)
+                if not phrase or f" {phrase} " not in normalized_transcript:
                     raise ValueError("Source phrase missing from transcript")
             return result
         except (ValueError, TypeError, ArithmeticError):

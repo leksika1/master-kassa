@@ -1,8 +1,10 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -95,3 +97,76 @@ async def test_tool_discovery_paginates_and_redacts_values(monkeypatch):
     monkeypatch.setattr(client, "_session", ready)
     assert await client.list_tools() == {"tools": [{"name": "get_payment"}, {"name": "[redacted]"}]}
     assert seen == [None, "first"]
+
+
+class EventStream(httpx.AsyncByteStream):
+    def __init__(self, queue):
+        self.queue = queue
+
+    async def __aiter__(self):
+        yield b"event: endpoint\ndata: /messages\n\n"
+        while True:
+            response = await self.queue.get()
+            yield f"event: message\ndata: {json.dumps(response)}\n\n".encode()
+
+
+def rpc_response(request):
+    if request["method"] == "initialize":
+        payload = {"protocolVersion": "2025-03-26", "capabilities": {},
+                   "serverInfo": {"name": "tests", "version": "1.0"}}
+    elif request["method"] == "tools/list":
+        payload = {"tools": [{"name": "get_payment", "inputSchema": {"type": "object"}}]}
+    else:
+        payload = {"content": [], "structuredContent": {"status": "succeeded"}}
+    return {"jsonrpc": "2.0", "id": request["id"], "result": payload}
+
+
+def configured_sdk(client, monkeypatch, handle):
+    transport = httpx.MockTransport(handle)
+
+    def factory(headers=None, timeout=None, auth=None):
+        return httpx.AsyncClient(transport=transport, headers=headers, timeout=timeout, auth=auth)
+
+    monkeypatch.setattr(client, "_sse_http", factory)
+
+
+async def test_real_sdk_falls_back_to_sse_after_streamable_http_405(monkeypatch):
+    client = YooKassaMCP(SecretStr(uuid4().hex), timeout=1, read_attempts=1)
+    requests = []
+    events = asyncio.Queue()
+
+    async def handle(request):
+        requests.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=EventStream(events))
+        if request.url.path == "/hackathon":
+            return httpx.Response(405)
+        payload = json.loads(request.content)
+        if "id" in payload:
+            events.put_nowait(rpc_response(payload))
+        return httpx.Response(202)
+
+    configured_sdk(client, monkeypatch, handle)
+    assert await client.request("get_payment", {"id": "test"}) == {"status": "succeeded"}
+    assert requests[:2] == [("POST", "/hackathon"), ("GET", "/hackathon")]
+    assert requests.count(("POST", "/messages")) == 4
+
+
+async def test_real_sdk_does_not_try_sse_after_money_tool_is_sent(monkeypatch):
+    client = YooKassaMCP(SecretStr(uuid4().hex), timeout=1, read_attempts=3)
+    requests = []
+
+    async def handle(request):
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        requests.append(payload["method"])
+        if payload["method"] == "initialize":
+            return httpx.Response(200, json=rpc_response(payload))
+        if payload["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(500)
+
+    configured_sdk(client, monkeypatch, handle)
+    with pytest.raises(MCPError, match="unavailable"):
+        await client.request("create_payment", {})
+    assert requests == ["initialize", "notifications/initialized", "tools/call"]

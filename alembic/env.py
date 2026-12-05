@@ -6,7 +6,7 @@ from master_kassa.config import Settings
 from master_kassa.db.models import Base
 from master_kassa.db.session import connect
 
-url = Settings().database_url.get_secret_value()
+url = Settings().database_connection_url
 
 
 def offline():

@@ -31,15 +31,17 @@ def render(notification, fake: bool):
             text += f"\n{data['url']}"
         if kind == "checkout" and data["purpose"] == Purpose.DIAGNOSTICS:
             text += "\nЛимит ниже разрешает оплату выполненных допработ с сохранённой карты."
-            markup = keyboard(*(markup.inline_keyboard if markup else []), *limit_keyboard(order).inline_keyboard)
+            limits = limit_keyboard(order, data.get("limit_version", 0))
+            markup = keyboard(*(markup.inline_keyboard if markup else []), *limits.inline_keyboard)
     elif kind == "diagnostics_offer":
         text = "Диагностика готова. " + START_CONSENT.format(amount=price)
         markup = keyboard([button(ACCEPT_CHECKOUT, "join", order)])
     elif kind == "final_offer":
         text = f"Итого {price}. "
         controls = []
-        if data["card"] and data["last4"]:
-            text += f"Списать с карты *{data['last4']}?"
+        if data["card"]:
+            text += (f"Списать с карты *{data['last4']}?" if data["last4"]
+                     else "Списать сохранённым способом оплаты?")
             controls.append([button("Подтвердить списание", "card", order, data["card"])])
         controls.append([button("Получить счёт", "invoice", order)])
         markup = keyboard(*controls)
@@ -50,9 +52,10 @@ def render(notification, fake: bool):
             markup = keyboard([button("Новая ссылка", "retrylink", order, operation)])
         else:
             rows = []
-            if data["card"] and data["last4"]:
-                rows.append([button(f"Повторить с карты *{data['last4']}", "retrycard", order,
-                                    f"{operation}.{data['card']}")])
+            if data["card"]:
+                label = ("Повторить с карты *" + data["last4"] if data["last4"]
+                         else "Повторить сохранённым способом")
+                rows.append([button(label, "retrycard", order, f"{operation}.{data['card']}")])
             rows.append([button("Новый счёт", "retryinv", order, operation)])
             markup = keyboard(*rows)
     elif kind == "paid_master":
@@ -73,6 +76,11 @@ def render(notification, fake: bool):
         text = f"Оплата отменена ({subject}). Клиент получил варианты повторной оплаты."
     elif kind == "provider_unknown":
         text = f"Нужно сверить результат в ЮKassa ({subject}). Код операции {data['operation_key']}."
+    elif kind == "owner_reconciliation":
+        kind_label = "счёта" if data["mode"] == "invoice" else "платежа"
+        text = (f"ЮKassa ещё не подтвердила исход ({subject}, {price}). "
+                f"Найдите ID {kind_label} по коду {data['operation_key']} в ЮKassa. "
+                f"Затем отправьте /reconcile {data['operation_id']} ID")
     elif kind == "overdue":
         text = f"Клиент ещё не оплатил ({subject})."
     else:
@@ -106,6 +114,11 @@ class Delivery:
                 if event.kind in {"checkout", "reminder"}:
                     operation = await session.get(PaymentOp, event.data["operation_id"])
                     if operation.status != OperationStatus.PENDING:
+                        event.delivered_at = now()
+                        continue
+                if event.kind == "owner_reconciliation":
+                    operation = await session.get(PaymentOp, event.data["operation_id"])
+                    if operation.status != OperationStatus.UNKNOWN:
                         event.delivered_at = now()
                         continue
                 event.next_attempt_at = now() + timedelta(minutes=2)
