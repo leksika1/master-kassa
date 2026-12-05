@@ -117,6 +117,11 @@ def render(notification, fake: bool):
                 f"Код операции {data['operation_key']}.")
         if data.get("claim_id"):
             text = f"Претензия №{data['claim_id']}. {text}"
+    elif kind == "external_refund_review":
+        text = (f"Не удалось определить позиции внешнего возврата по платежу №{data['payment_op_id']}. "
+                "Проверьте возврат в ЮKassa и укажите номера позиций исходного чека, начиная с 1:\n"
+                f"/reconcile_refund {data['payment_op_id']} {data['refund_id']} 1,2 "
+                "(замените 1,2 фактическими номерами). До сверки новые возвраты заблокированы.")
     elif kind == "refund_receipt":
         text = ("Чек возврата зарегистрирован." if data["status"] == "succeeded"
                 else "ЮKassa сообщила об ошибке регистрации чека возврата.")

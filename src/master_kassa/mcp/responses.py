@@ -1,3 +1,7 @@
+from decimal import DecimalException
+
+from master_kassa.domain.money import parse_amount
+
 from .types import MCPError
 
 
@@ -14,6 +18,27 @@ def money_object(data: object) -> dict:
     if not isinstance(data.get("status"), str) or not isinstance(data.get("amount"), dict):
         raise MCPError("Invalid MCP money response")
     return data
+
+
+def refund_object(data: object) -> dict:
+    row = money_object(data)
+    object_id(row.get("payment_id"))
+    if row["status"] not in {"pending", "succeeded", "canceled"}:
+        raise MCPError("Invalid MCP refund status")
+    try:
+        parse_amount(row["amount"])
+    except (ValueError, DecimalException):
+        raise MCPError("Invalid MCP refund amount") from None
+    return row
+
+
+def refund_page(data: object) -> dict:
+    page = page_object(data)
+    if page.get("next_cursor") == "":
+        raise MCPError("Invalid MCP refund cursor")
+    for item in page["items"]:
+        refund_object(item)
+    return page
 
 
 def invoice_payment_id(invoice: dict) -> str | None:

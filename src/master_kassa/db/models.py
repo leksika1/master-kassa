@@ -155,6 +155,7 @@ class PaymentOp(Operation, Base):
 
     payment_id: Mapped[str | None] = mapped_column(String(128), unique=True)
     invoice_id: Mapped[str | None] = mapped_column(String(128), unique=True)
+    candidate_provider_id: Mapped[str | None] = mapped_column(String(128))
     master_approval_id: Mapped[int] = mapped_column(ForeignKey("approvals.id"))
     limit_consent_id: Mapped[int | None] = mapped_column(ForeignKey("approvals.id"))
     mode: Mapped[str] = mapped_column(String(16))

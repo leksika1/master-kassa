@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, DecimalException
+from hashlib import sha256
 from typing import Literal, TypedDict, Unpack
 from uuid import uuid4
 
@@ -11,26 +12,27 @@ from master_kassa.db.models import (
     Approval, AuditLog, Business, Client, ClientLimit, EstimateLine, PaymentOp,
     RefundOp, SavedPaymentMethod, WorkOrder, now,
 )
-from master_kassa.db.repositories import contact_of, locked_order, order_lines, snapshot
+from master_kassa.db.repositories import approval_for_event, contact_of, locked_order, notify, order_lines, snapshot
 from master_kassa.db.session import Sessions
 from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.money import amount_json, parse_amount
 from master_kassa.domain.receipt import cart_for, check_receipt, receipt_for
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.mcp.arguments import ToolArguments, operation_reference
-from master_kassa.mcp.responses import invoice_payment_id, money_object, object_id, page_object
+from master_kassa.mcp.responses import invoice_payment_id, money_object, object_id, page_object, refund_object, refund_page
 from master_kassa.mcp.types import (
-    DateFilters, MCPError, MCPTransport, MoneyResult, Page, PaymentFilters, ReadTool, RefundFilters,
+    DateFilters, MCPError, MCPNotSent, MCPTransport, MoneyResult, Page, PaymentFilters, ReadTool, RefundFilters,
     WriteTool,
 )
 
-from .consent import recorded
+from .consent import from_action, recorded
 from .errors import GuardViolation
 from .extra_limit import limit_used
 
 NON_CANCELED = (
     OperationStatus.RESERVED, OperationStatus.UNKNOWN, OperationStatus.PENDING, OperationStatus.SUCCEEDED
 )
+EXTERNAL_REFUND_RECONCILIATION = "external_refund_reconciliation"
 
 
 class ReceiptFilters(DateFilters, total=False):
@@ -84,6 +86,10 @@ class RulesGuard:
                 invoice_payment_id(result)
         elif tool in {"get_payments_list", "get_receipts"}:
             page_object(result)
+        elif tool == "get_refund":
+            refund_object(result)
+        elif tool == "get_refunds_list":
+            refund_page(result)
         return result
 
     async def get_payment(self, payment_id: str, *, order_id: int | None = None) -> MoneyResult:
@@ -151,6 +157,15 @@ class RulesGuard:
                     raise GuardViolation("mode")
                 elif isinstance(command, Refund) and op.payment_op_id != command.payment_op_id:
                     raise GuardViolation("refund_payment")
+                elif op.status == OperationStatus.NOT_SENT:
+                    if isinstance(command, Charge):
+                        reservation, arguments = await self._reserve_charge(session, order, command)
+                        op.limit_consent_id = reservation.limit_consent_id
+                    else:
+                        reservation, arguments = await self._reserve_refund(session, order, command)
+                    op.idempotency_key = reservation.idempotency_key
+                    op.created_at = now()
+                    op.status = OperationStatus.RESERVED
             except GuardViolation as exc:
                 self._audit(session, tool, command.order_id, False, exc.reason)
                 denial = exc
@@ -168,31 +183,31 @@ class RulesGuard:
             result = self._result(tool, raw, op.amount, op.mode if isinstance(op, PaymentOp) else None)
             if isinstance(op, RefundOp) and result.get("payment_id") != arguments["payment_id"]:
                 raise MCPError("Unexpected refund payment")
-        except MCPError:
+        except MCPError as exc:
+            reason = "unknown"
             async with self.sessions.begin() as session:
-                if isinstance(op, PaymentOp):
-                    await locked_order(session, command.order_id)
+                await locked_order(session, command.order_id)
                 current = await session.get(model, op.id, with_for_update=True)
                 if current.status == OperationStatus.RESERVED:
-                    current.status = OperationStatus.UNKNOWN
+                    if isinstance(exc, MCPNotSent) and raw is None:
+                        current.status = OperationStatus.NOT_SENT
+                        reason = "not_sent"
+                    else:
+                        current.status = OperationStatus.UNKNOWN
                     if isinstance(current, PaymentOp) and isinstance(raw, dict):
                         try:
                             identifier = object_id(raw.get("id"))
                         except MCPError:
                             pass
                         else:
-                            if tool == "create_invoice":
-                                current.invoice_id = identifier
-                            else:
-                                current.payment_id = identifier
-                self._audit(session, tool, command.order_id, False, "provider_unknown")
-            raise GuardViolation("unknown") from None
+                            current.candidate_provider_id = identifier
+                self._audit(session, tool, command.order_id, False, f"provider_{reason}")
+            raise GuardViolation(reason) from None
 
         async with self.sessions.begin() as session:
-            if isinstance(op, PaymentOp):
-                await locked_order(session, command.order_id)
+            await locked_order(session, command.order_id)
             current = await session.get(model, op.id, with_for_update=True)
-            if isinstance(current, PaymentOp) and current.status != OperationStatus.RESERVED:
+            if current.status != OperationStatus.RESERVED:
                 if current.result is None:
                     raise GuardViolation("unknown")
                 return current.result
@@ -212,8 +227,8 @@ class RulesGuard:
         for _ in range(20):
             if result is not None:
                 return result
-            if status == OperationStatus.UNKNOWN:
-                raise GuardViolation("unknown")
+            if status in (OperationStatus.UNKNOWN, OperationStatus.NOT_SENT):
+                raise GuardViolation(status)
             await asyncio.sleep(0.05)
             async with self.sessions() as session:
                 operation = await session.get(model, op_id)
@@ -409,13 +424,41 @@ class RulesGuard:
         ).where(
             RefundOp.payment_op_id == payment.id, RefundOp.status.in_(NON_CANCELED),
         ))).all()
-        committed = sum(external.values(), Decimal("0.00")) + sum(
+        committed = sum((parse_amount(row["amount"]) for row in external.values()), Decimal("0.00")) + sum(
             row.amount for row, _ in local if row.refund_id not in external
         )
+        occupied = set()
+        unresolved = False
+        local_ids = {row.refund_id for row, _ in local}
+        for refund_id, row in external.items():
+            if refund_id in local_ids:
+                continue
+            event_key = self._external_refund_key(payment.id, refund_id)
+            resolution = await approval_for_event(session, order.id, EXTERNAL_REFUND_RECONCILIATION, event_key)
+            previous = None
+            if (resolution and resolution.amount == parse_amount(row["amount"])
+                    and resolution.details.get("payment_op_id") == payment.id
+                    and resolution.details.get("refund_id") == refund_id):
+                previous = resolution.details.get("line_indexes")
+            receipt_indexes = await self._external_refund_lines(session, order, payment, row)
+            manual_indexes = previous if self._valid_indexes(payment, previous) else []
+            if receipt_indexes is not None or manual_indexes:
+                occupied.update(receipt_indexes or ())
+                occupied.update(manual_indexes)
+                continue
+            unresolved = True
+            business = await session.get(Business, order.business_id)
+            for owner in set(business.owner_tg_ids):
+                await notify(session, order, owner, "external_refund_review", f"{event_key}:{owner}",
+                             payment_op_id=payment.id, refund_id=refund_id)
         if committed + amount > payment.amount:
             raise GuardViolation("refund_balance")
+        if unresolved:
+            raise GuardViolation("refund_external_review")
         # The order lock in _execute serializes this check with inserting each reservation.
         selected = set(indexes)
+        if selected.intersection(occupied):
+            raise GuardViolation("refund_lines")
         for _, details in local:
             previous = details.get("line_indexes")
             if (not isinstance(previous, list) or not previous or
@@ -426,7 +469,7 @@ class RulesGuard:
                 raise GuardViolation("refund_lines")
 
     async def _external_refunds(self, session, order, payment):
-        refunds: dict[str, Decimal] = {}
+        refunds: dict[str, dict] = {}
         seen = set()
         filters = {"payment_id": payment.payment_id, "limit": 100}
         try:
@@ -434,13 +477,15 @@ class RulesGuard:
             if (verified["id"] != payment.payment_id or verified["status"] != "succeeded"
                     or parse_amount(verified["amount"]) != payment.amount):
                 raise GuardViolation("refund_payment")
-            while True:
+            for _ in range(20):
                 page = await self._read("get_refunds_list", filters, order.id, session)
                 for row in page["items"]:
                     if row["payment_id"] != payment.payment_id or not row["id"]:
                         raise ValueError("Unexpected refund record")
                     if self.refund_status_of(row) != OperationStatus.CANCELED:
-                        refunds[row["id"]] = parse_amount(row["amount"])
+                        if row["id"] in refunds and refunds[row["id"]] != row:
+                            raise ValueError("Conflicting refund records")
+                        refunds[row["id"]] = row
                 cursor = page.get("next_cursor")
                 if not cursor:
                     return refunds
@@ -448,8 +493,110 @@ class RulesGuard:
                     raise ValueError("Repeated refund cursor")
                 seen.add(cursor)
                 filters["next_cursor"] = cursor
+            raise ValueError("Refund history exceeded its search range")
         except (MCPError, KeyError, ValueError, DecimalException, TypeError):
             raise GuardViolation("refund_read") from None
+
+    @staticmethod
+    def _external_refund_key(payment_id, refund_id):
+        return f"{payment_id}:{sha256(refund_id.encode()).hexdigest()}"
+
+    @staticmethod
+    def _valid_indexes(payment, indexes):
+        return (isinstance(indexes, list) and bool(indexes)
+                and all(type(index) is int and 0 <= index < len(payment.receipt["items"]) for index in indexes)
+                and len(indexes) == len(set(indexes)))
+
+    async def reconcile_external_refund(self, business_id, payment_id, refund_id, indexes, action):
+        async with self.sessions.begin() as session:
+            payment = await session.get(PaymentOp, payment_id)
+            order = await locked_order(session, payment.work_order_id) if payment else None
+            business = await session.get(Business, business_id)
+            if order is None or business is None or order.business_id != business_id or action.actor not in business.owner_tg_ids:
+                raise GuardViolation("owner")
+            if payment.status != OperationStatus.SUCCEEDED or not payment.payment_id:
+                raise GuardViolation("refund_payment")
+            refund = (await self._external_refunds(session, order, payment)).get(refund_id)
+            local = await session.scalar(select(RefundOp.id).where(RefundOp.refund_id == refund_id))
+            if refund is None or local is not None:
+                raise GuardViolation("refund_payment")
+            if not self._valid_indexes(payment, indexes):
+                raise GuardViolation("receipt")
+            indexes = sorted(indexes)
+            receipt_indexes = await self._external_refund_lines(session, order, payment, refund)
+            if receipt_indexes is not None and receipt_indexes != indexes:
+                raise GuardViolation("refund_external_review")
+            amount = parse_amount(refund["amount"])
+            covered = sum(parse_amount(item["amount"]) * item["quantity"]
+                          for item in (payment.receipt["items"][index] for index in indexes))
+            if covered < amount:
+                raise GuardViolation("amount")
+            key = self._external_refund_key(payment.id, refund_id)
+            existing = await approval_for_event(session, order.id, EXTERNAL_REFUND_RECONCILIATION, key)
+            if existing:
+                if existing.amount != amount or existing.details.get("line_indexes") != indexes:
+                    raise GuardViolation("refund_external_review")
+                return
+            approval = from_action(order, action, EXTERNAL_REFUND_RECONCILIATION, Purpose.REFUND, amount,
+                                   payment_op_id=payment.id, refund_id=refund_id, line_indexes=indexes)
+            approval.event_key = key
+            session.add(approval)
+            self._audit(session, "refund_reconcile", order.id, True, "owner_mapped_external_refund")
+
+    async def _external_refund_lines(self, session, order, payment, refund):
+        filters = {"refund_id": refund["id"], "limit": 100}
+        seen = set()
+        receipt = None
+        try:
+            for _ in range(20):
+                page = await self._read("get_receipts", filters, order.id, session)
+                for row in page["items"]:
+                    if (row.get("refund_id") != refund["id"] or row.get("type") != "refund"
+                            or row.get("payment_id", payment.payment_id) != payment.payment_id):
+                        return None
+                    if row.get("status") == "canceled":
+                        continue
+                    if receipt is not None or row.get("status") not in {"succeeded", "pending"}:
+                        return None
+                    receipt = row
+                cursor = page.get("next_cursor")
+                if cursor is None:
+                    return self._match_receipt_lines(payment, refund, receipt) if receipt else None
+                if not cursor or cursor in seen:
+                    return None
+                seen.add(cursor)
+                filters["cursor"] = cursor
+        except (MCPError, KeyError, ValueError, DecimalException, TypeError):
+            return None
+        return None
+
+    @staticmethod
+    def _match_receipt_lines(payment, refund, receipt):
+        items = receipt.get("items")
+        if not isinstance(items, list) or not items:
+            return None
+        quantities = {}
+        total = Decimal("0.00")
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("description"), str):
+                return None
+            price = parse_amount(item["amount"])
+            raw_quantity = item["quantity"]
+            if type(raw_quantity) not in (int, float, str, Decimal):
+                return None
+            quantity = Decimal(str(raw_quantity))
+            if not quantity.is_finite() or quantity <= 0:
+                return None
+            matches = [index for index, original in enumerate(payment.receipt["items"])
+                       if original["description"] == item["description"] and parse_amount(original["amount"]) == price]
+            if len(matches) != 1:
+                return None
+            index = matches[0]
+            quantities[index] = quantities.get(index, 0) + quantity
+            if quantities[index] > payment.receipt["items"][index]["quantity"]:
+                return None
+            total += price * quantity
+        return list(quantities) if total == parse_amount(refund["amount"]) else None
 
     @staticmethod
     def refund_status_of(result: dict) -> OperationStatus:

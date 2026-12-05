@@ -17,12 +17,12 @@ from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Up
 from sqlalchemy import select
 
 from master_kassa.bot.__main__ import Runtime, build_runtime, start_runtime_tasks
-from master_kassa.bot.client import LimitInput
 from master_kassa.bot.keyboards import Action
 from master_kassa.bot.notifications import Delivery, render
 from master_kassa.config import Settings
-from master_kassa.db.models import Approval, Base, Business, SavedPaymentMethod, now
+from master_kassa.db.models import Approval, Base, Business, PaymentOp, SavedPaymentMethod, now
 from master_kassa.db.session import connect
+from master_kassa.domain.money import amount_json
 from master_kassa.domain.states import ConsentType
 from master_kassa.llm.claim_tools import ClaimTools
 from master_kassa.llm.extra_work import EXPLANATION_SCHEMA, REPLY_SCHEMA
@@ -148,10 +148,11 @@ class App:
         )
         return await self.dispatcher.feed_update(self.delivery.bot, Update(update_id=event, message=message))
 
-    async def press(self, sent, verb):
+    async def press(self, sent, verb, *, arg=None):
         event = next(self.events)
         data = next(button.callback_data for row in sent.reply_markup.inline_keyboard for button in row
-                    if Action.unpack(button.callback_data).verb == verb)
+                    if Action.unpack(button.callback_data).verb == verb
+                    and (arg is None or Action.unpack(button.callback_data).arg == arg))
         callback = CallbackQuery(
             id=str(event), from_user=User(id=sent.chat.id, is_bot=False, first_name="Участник"),
             chat_instance=str(sent.chat.id), message=sent, data=data,
@@ -291,13 +292,65 @@ async def test_text_without_feature_dialog_reaches_core(app):
     await app.message(MASTER, "/new")
     await app.message(MASTER, "Иван")
     assert "Укажите телефон" in app.telegram.messages[-1].text
-    order = await app.order()
-    context = app.dispatcher.fsm.get_context(bot=app.delivery.bot, chat_id=CLIENT, user_id=CLIENT)
-    await context.set_state(LimitInput.amount)
-    await context.set_data({"order_id": order.id, "limit_version": 0})
-    await app.message(CLIENT, "2500")
+    order = await app.paid_diagnostics()
+    await app.message(CLIENT, f"/start {order.order_token}")
+    await app.press(app.telegram.messages[-1], "lim", arg="0.custom")
+    await app.message(CLIENT, "2500", reply_to=app.telegram.messages[-1])
     assert "Лимит 2 500 ₽ сохранён" in app.telegram.messages[-1].text
     assert not app.chat.tool_rounds and not app.chat.completions
+
+
+async def test_final_review_limit_reply_is_bound_to_order(app):
+    first = await app.paid_diagnostics()
+    second = await app.paid_diagnostics()
+    await app.message(CLIENT, f"/start {first.order_token}")
+    await app.press(app.telegram.messages[-1], "lim", arg="0.custom")
+    first_prompt = app.telegram.messages[-1]
+    await app.message(CLIENT, f"/start {second.order_token}")
+    second_limits = app.telegram.messages[-1]
+    await app.press(second_limits, "lim", arg="0.custom")
+    second_prompt = app.telegram.messages[-1]
+    await app.press(second_limits, "lim", arg="0.custom")
+    stale_prompt = app.telegram.messages[-1]
+    await app.message(CLIENT, "9000")
+    assert await app.runtime.billing.limit_version(first.id, CLIENT) == 0
+    assert await app.runtime.billing.limit_version(second.id, CLIENT) == 0
+    await app.message(CLIENT, "5000", reply_to=first_prompt)
+    first_version = await app.runtime.billing.limit_version(first.id, CLIENT)
+    assert first_version != 0
+    assert await app.runtime.billing.limit_version(second.id, CLIENT) == 0
+    await app.message(CLIENT, "1000", reply_to=second_prompt)
+    second_version = await app.runtime.billing.limit_version(second.id, CLIENT)
+    await app.message(CLIENT, "8000", reply_to=stale_prompt)
+    assert await app.runtime.billing.limit_version(second.id, CLIENT) == second_version
+    assert "изменились" in app.telegram.messages[-1].text
+    async with app.runtime.orders.sessions() as session:
+        for version, order, prompt, amount in [(first_version, first, first_prompt, 5000),
+                                                (second_version, second, second_prompt, 1000)]:
+            consent = await session.get(Approval, version)
+            assert (consent.work_order_id, consent.amount) == (order.id, amount)
+            assert consent.details == {"unlimited": False, "prompt_id": prompt.message_id, "limit_version": 0}
+
+
+async def test_final_review_external_refund_can_be_reconciled_only_by_owner(app):
+    order = await app.paid_diagnostics()
+    sessions = app.runtime.orders.sessions
+    async with sessions() as session:
+        payment = await session.scalar(select(PaymentOp).where(PaymentOp.work_order_id == order.id))
+    app.runtime.fake.refunds["external"] = {
+        "id": "external", "payment_id": payment.payment_id, "status": "succeeded",
+        "amount": amount_json(payment.amount),
+    }
+    command = f"/reconcile_refund {payment.id} external 1"
+    await app.message(CLIENT, command)
+    assert "доступна владельцу" in app.telegram.messages[-1].text
+    await app.message(OWNER, command)
+    assert "Позиции внешнего возврата записаны" in app.telegram.messages[-1].text
+    async with sessions() as session:
+        consent = await session.scalar(select(Approval).where(Approval.details["refund_id"].as_string() == "external"))
+        assert consent.actor_tg_id == OWNER
+        assert consent.details == {"payment_op_id": payment.id, "refund_id": "external", "line_indexes": [0]}
+    assert app.runtime.fake.calls["create_refund"] == 0
 
 
 async def test_standalone_customer_complaint_is_preserved(app):

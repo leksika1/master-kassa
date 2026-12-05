@@ -4,9 +4,9 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from master_kassa.db.models import Approval, Asset, Business, Client, PaymentOp, RefundOp, WorkOrder, now
+from master_kassa.db.models import Approval, Asset, Business, Client, PaymentOp, RefundOp, WorkOrder, now, utc
 from master_kassa.db.repositories import approval_for_event, locked_order, notify
-from master_kassa.domain.states import ConsentType, Purpose
+from master_kassa.domain.states import ConsentType, OperationStatus, Purpose
 from master_kassa.llm.claim_tools import ClaimTools
 from master_kassa.llm.investigation import REFUNDS, InvestigationUnavailable
 from master_kassa.rules.consent import from_action
@@ -23,6 +23,13 @@ DECISIONS = {
     "reject": "Отказать по претензии",
     "review": "Нужна ручная проверка",
 }
+PAYMENT_PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "итоговый ремонт", Purpose.EXTRA: "допработы"}
+
+
+def payment_label(payment):
+    date = utc(payment.provider_paid_at or payment.created_at).date().isoformat()
+    date_label = "оплачен" if payment.provider_paid_at else "создан"
+    return f"№{payment.id} · {PAYMENT_PURPOSES[payment.purpose]} · {date_label} {date}"
 
 
 def refund_needs_warranty_decision(details):
@@ -131,10 +138,13 @@ class Claims:
 
     @staticmethod
     async def _owner_cards(session, order, business, claim):
+        details = claim.details
+        payment = await session.get(PaymentOp, details["payment_ref"]) if details.get("payment_ref") else None
         for owner in set(business.owner_tg_ids):
             await notify(session, order, owner, "claim_proposal",
                          f"{claim.id}:{claim.details['version']}:{owner}", claim_id=claim.id,
-                         complaint=claim.raw_text[:700], **claim.details)
+                         complaint=claim.raw_text[:700], payment_label=payment_label(payment) if payment else None,
+                         **details)
 
     async def _owner_claim(self, session, claim_id, actor, version):
         claim = await session.get(Approval, claim_id)
@@ -162,6 +172,39 @@ class Claims:
         if payment is None or payment.work_order_id != order.id:
             raise FlowError("У предложения нет платёжных позиций для изменения.")
         return payment
+
+    async def payment_choices(self, claim_id, actor, version):
+        async with self.sessions() as session:
+            claim, order, _ = await self._owner_claim(session, claim_id, actor, version)
+            self._open(claim)
+            payments = await session.scalars(select(PaymentOp).where(
+                PaymentOp.work_order_id == order.id, PaymentOp.status == OperationStatus.SUCCEEDED,
+                PaymentOp.payment_id.is_not(None),
+            ).order_by(PaymentOp.id.desc()))
+            return [(payment.id, payment_label(payment)) for payment in payments]
+
+    async def select_payment(self, claim_id, version, action, payment_ref):
+        async with self.sessions.begin() as session:
+            claim, order, business = await self._owner_claim(session, claim_id, action.actor, version)
+            self._open(claim)
+            payment = await session.get(PaymentOp, payment_ref)
+            if (payment is None or payment.work_order_id != order.id
+                    or payment.status != OperationStatus.SUCCEEDED or not payment.payment_id):
+                raise FlowError("Выберите успешный платёж по этой претензии.")
+            tools = ClaimTools(self.refunds.guard, business.id, order.id, self.catalog, utc(claim.created_at))
+            await tools.load_order(session, order)
+            categories = tools.categories[payment.id]
+            claim.details = {
+                "state": "review", "version": version + 1, "decision": "review", "payment_ref": payment.id,
+                "owner_text": "Платёж выбран владельцем. Выберите позиции для возврата.", "line_indexes": [],
+                "line_categories": {str(index): category for index, category in categories.items()},
+                "line_warranties": tools.line_warranties[payment.id], "warranty_category": None,
+                "warranty_rules": {category: self._rule(category) for category in set(categories.values())
+                                   if category in self.catalog.warranty},
+                "selected_by": action.actor, "selection_message_id": action.message_id,
+            }
+            RulesGuard._audit(session, "claim_change", order.id, True, "owner_selected_payment")
+            await self._owner_cards(session, order, business, claim)
 
     async def editable(self, claim_id, actor, version):
         async with self.sessions() as session:
@@ -202,7 +245,7 @@ class Claims:
         if denial:
             raise denial
 
-    async def approve(self, claim_id, version, action, *, accept_warranty_exception=False):
+    async def approve(self, claim_id, version, action, *, accept_warranty_exception=False, payment_ref=None):
         async with self.sessions.begin() as session:
             claim, order, _ = await self._owner_claim(session, claim_id, action.actor, version)
             details = claim.details
@@ -214,12 +257,17 @@ class Claims:
                 return None
 
             payment = await self._payment(session, claim, order)
+            if payment_ref is not None and payment_ref != payment.id:
+                raise FlowError("Платёж не совпадает с карточкой. Откройте свежее предложение.")
             event_key = f"claim:{claim.id}:{version}"
             approval = await approval_for_event(session, order.id, ConsentType.OWNER_REFUND, event_key)
             if approval is None and details["state"] == "approved":
                 legacy = await approval_for_event(session, order.id, ConsentType.OWNER_REFUND, f"claim:{claim.id}")
                 if legacy and legacy.details.get("version") == version:
                     approval = legacy
+            if approval is not None and (approval.details.get("payment_op_id") != payment.id
+                                         or approval.details.get("line_indexes") != details["line_indexes"]):
+                raise FlowError("Платёж или позиции не совпадают с подтверждённым возвратом.")
             if approval is None:
                 if refund_needs_warranty_decision(details) and not accept_warranty_exception:
                     raise FlowError("Явно подтвердите возврат по позициям с истёкшим или неизвестным сроком гарантии.")

@@ -25,6 +25,7 @@ TERMINAL_RECEIPTS = ("succeeded", "canceled")
 REFUND_NO_RECEIPT = "not_applicable"
 REFUND_CLOCK_SKEW = timedelta(minutes=2)
 REFUND_MATCH_WINDOW = timedelta(minutes=10)
+RESERVATION_TIMEOUT = timedelta(minutes=10)
 
 
 class Poller:
@@ -76,6 +77,7 @@ class Poller:
             ).where(
                 WorkOrder.business_id == self.business_id,
                 or_(
+                    (RefundOp.status == OperationStatus.RESERVED) & (RefundOp.created_at <= now() - RESERVATION_TIMEOUT),
                     (RefundOp.status == OperationStatus.UNKNOWN) & RefundOp.refund_id.is_(None),
                     RefundOp.refund_id.is_not(None) & or_(
                         RefundOp.status == OperationStatus.PENDING,
@@ -93,7 +95,7 @@ class Poller:
         for operation in operations:
             try:
                 await handler(operation)
-            except (MCPError, ValueError, DecimalException, KeyError, TypeError) as exc:
+            except Exception as exc:
                 logger.warning("poll_result_unavailable model=%s id=%s type=%s",
                                model.__name__, operation.id, type(exc).__name__)
 
@@ -273,21 +275,22 @@ class Poller:
                      card=card_key(method) if method else None)
 
     async def _unresolved(self, observed):
-        if observed.status == OperationStatus.RESERVED and now() - utc(observed.created_at) < timedelta(minutes=10):
+        if observed.status == OperationStatus.RESERVED and now() - utc(observed.created_at) < RESERVATION_TIMEOUT:
             return
         try:
             recovered = await self._find_operation(observed)
+            operation = await self._attach_result(observed, recovered) if recovered is not None else None
         except (MCPError, ValueError, DecimalException, KeyError, TypeError):
             recovered = None
         if recovered is not None:
-            operation = await self._attach_result(observed, recovered)
             if operation is not None:
                 await self._payment(operation, recovered=recovered)
             return
         async with self.sessions.begin() as session:
             order = await locked_order(session, observed.work_order_id)
             operation = await session.get(PaymentOp, observed.id, with_for_update=True)
-            if operation.status in (OperationStatus.UNKNOWN, OperationStatus.RESERVED):
+            if (operation.idempotency_key == observed.idempotency_key
+                    and operation.status in (OperationStatus.UNKNOWN, OperationStatus.RESERVED)):
                 operation.status = OperationStatus.UNKNOWN
                 await notify(session, order, order.master_tg_id, "provider_unknown", str(operation.id),
                              purpose=operation.purpose, operation_key=operation.idempotency_key)
@@ -300,9 +303,7 @@ class Poller:
     async def _find_operation(self, operation, submitted_id: str | None = None) -> dict | None:
         invoice = operation.mode == "invoice"
         stored_id = operation.invoice_id if invoice else operation.payment_id
-        if stored_id is not None and submitted_id not in (None, stored_id):
-            raise MCPError("Different provider object already recorded")
-        identifier = stored_id or submitted_id
+        identifier = submitted_id or operation.candidate_provider_id or stored_id
         if identifier is None:
             if invoice:
                 return None
@@ -313,11 +314,11 @@ class Poller:
         get = self.guard.get_invoice if invoice else self.guard.get_payment
         record = await get(identifier, order_id=operation.work_order_id)
         status = self._verify(record, identifier, operation.amount)
-        if stored_id is None and not matches_operation(record, operation.idempotency_key):
+        if not matches_operation(record, operation.idempotency_key):
             raise MCPError("Provider result lacks the order's operation key")
         if invoice and status == OperationStatus.SUCCEEDED and not invoice_payment_id(record):
             raise MCPError("Invoice is missing its payment")
-        if submitted_id is not None and stored_id is None and not invoice and status == OperationStatus.CANCELED:
+        if not invoice and status == OperationStatus.CANCELED:
             if await self._find_payment_id(operation) != identifier:
                 raise MCPError("Canceled payment could not be reconciled uniquely")
         return record
@@ -349,7 +350,8 @@ class Poller:
         async with self.sessions.begin() as session:
             order = await locked_order(session, observed.work_order_id)
             operation = await session.get(PaymentOp, observed.id, with_for_update=True)
-            if operation.status not in (OperationStatus.UNKNOWN, OperationStatus.RESERVED):
+            if (operation.idempotency_key != observed.idempotency_key
+                    or operation.status not in (OperationStatus.UNKNOWN, OperationStatus.RESERVED)):
                 return None
             if actor is not None:
                 business = await session.get(Business, order.business_id)
@@ -363,6 +365,7 @@ class Poller:
             )):
                 raise MCPError("The provider object belongs to a different operation")
             setattr(operation, field.key, identifier)
+            operation.candidate_provider_id = None
             operation.result = result
             operation.status = OperationStatus.PENDING
             operation.reconciled_at = None
@@ -394,7 +397,7 @@ class Poller:
             return (await session.get(PaymentOp, operation_id)).status
 
     async def _refund(self, observed):
-        if observed.status == OperationStatus.UNKNOWN:
+        if observed.status in (OperationStatus.UNKNOWN, OperationStatus.RESERVED):
             observed = await self._reconcile_unknown_refund(observed)
             if observed is None:
                 return
@@ -428,7 +431,17 @@ class Poller:
             await self._refund_notices(session, order, operation, status, receipt if receipt_finalized else None)
 
     async def _reconcile_unknown_refund(self, observed):
-        async with self.sessions() as session:
+        async with self.sessions.begin() as session:
+            await locked_order(session, observed.work_order_id)
+            operation = await session.get(RefundOp, observed.id, with_for_update=True)
+            if operation.idempotency_key != observed.idempotency_key or operation.refund_id is not None:
+                return None
+            if operation.status == OperationStatus.RESERVED:
+                if now() - utc(operation.created_at) < RESERVATION_TIMEOUT:
+                    return None
+                operation.status = OperationStatus.UNKNOWN
+            elif operation.status != OperationStatus.UNKNOWN:
+                return None
             payment = await session.get(PaymentOp, observed.payment_op_id)
             approval = await session.get(Approval, observed.approval_id)
         description = self._refund_description(approval.details)
@@ -436,7 +449,8 @@ class Poller:
         async with self.sessions.begin() as session:
             order = await locked_order(session, observed.work_order_id)
             operation = await session.get(RefundOp, observed.id, with_for_update=True)
-            if operation.status != OperationStatus.UNKNOWN or operation.refund_id is not None:
+            if (operation.idempotency_key != observed.idempotency_key
+                    or operation.status != OperationStatus.UNKNOWN or operation.refund_id is not None):
                 return None
             if found:
                 match, sent_at = found
