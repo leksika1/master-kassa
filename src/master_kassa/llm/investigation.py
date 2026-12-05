@@ -44,15 +44,34 @@ class Proposal(BaseModel):
 
 
 class ToolChat(Protocol):
-    async def tool_turn(self, messages: list[dict], tools: list[dict]) -> dict: ...
+    async def tool_turn(self, messages: list[dict], tools: list[dict]) -> object: ...
+
+
+class ClaimChat:
+    def __init__(self, client: ToolChat):
+        self.client = client
+
+    async def turn(self, messages):
+        reply = await self.client.tool_turn(messages, list(READ_TOOLS))
+        if isinstance(reply, dict):
+            return reply.get("content"), reply.get("tool_calls") or []
+        try:
+            calls = [
+                {"id": call.id, "type": "function",
+                 "function": {"name": call.name, "arguments": call.arguments}}
+                for call in reply.calls
+            ]
+            return reply.content, calls
+        except AttributeError:
+            raise ValueError("Unrecognized tool reply") from None
 
 
 class Investigation:
     def __init__(self, client: ToolChat | None):
-        self.client = client
+        self.chat = ClaimChat(client) if client is not None else None
 
     async def run(self, complaint: str, tools: ClaimTools) -> Proposal:
-        if self.client is None:
+        if self.chat is None:
             raise InvestigationUnavailable("No tool-calling provider configured")
         try:
             async with asyncio.timeout(90):
@@ -67,10 +86,9 @@ class Investigation:
         ]
         call_count = 0
         for _ in range(MAX_TURNS):
-            reply = await self.client.tool_turn(messages, list(READ_TOOLS))
-            calls = reply.get("tool_calls") or []
+            content, calls = await self.chat.turn(messages)
             if not calls:
-                proposal = Proposal.model_validate_json(reply["content"])
+                proposal = Proposal.model_validate_json(content)
                 self._validate(proposal, tools)
                 return proposal
 

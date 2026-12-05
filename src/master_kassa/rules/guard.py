@@ -357,27 +357,43 @@ class RulesGuard:
             }
         ):
             raise GuardViolation("receipt")
-        await self.check_refund_balance(session, order, payment, command.amount)
+        await self.check_refund_balance(session, order, payment, command.amount, indexes)
+        key = str(uuid4())
+        suffix = f" · MK:{key}"
         description = approval.details.get("description", "Возврат по заказу")
+        description = description[:250 - len(suffix)] + suffix
+        approval.details = {**approval.details, "refund_description_sent": description}
         return RefundOp(
             work_order_id=order.id, purpose=Purpose.REFUND, payment_op_id=payment.id,
-            approval_id=approval.id, amount=command.amount, receipt=command.receipt, idempotency_key=str(uuid4()),
+            approval_id=approval.id, amount=command.amount, receipt=command.receipt, idempotency_key=key,
         ), {"payment_id": payment.payment_id, "amount": amount_json(command.amount),
-            "receipt": command.receipt, "description": description[:250]}
+            "receipt": command.receipt, "description": description}
 
-    async def check_refund_balance(self, session, order, payment, amount: Decimal) -> None:
+    async def check_refund_balance(self, session, order, payment, amount: Decimal, indexes: list[int]) -> None:
         if (payment is None or payment.work_order_id != order.id
                 or payment.status != OperationStatus.SUCCEEDED or not payment.payment_id):
             raise GuardViolation("refund_payment")
         external = await self._external_refunds(session, order, payment)
-        local = await session.scalars(select(RefundOp).where(
+        local = (await session.execute(select(RefundOp, Approval.details).join(
+            Approval, Approval.id == RefundOp.approval_id,
+        ).where(
             RefundOp.payment_op_id == payment.id, RefundOp.status.in_(NON_CANCELED),
-        ))
+        ))).all()
         committed = sum(external.values(), Decimal("0.00")) + sum(
-            row.amount for row in local if row.refund_id not in external
+            row.amount for row, _ in local if row.refund_id not in external
         )
         if committed + amount > payment.amount:
             raise GuardViolation("refund_balance")
+        # The order lock in _execute serializes this check with inserting each reservation.
+        selected = set(indexes)
+        for _, details in local:
+            previous = details.get("line_indexes")
+            if (not isinstance(previous, list) or not previous or
+                    any(type(index) is not int or not 0 <= index < len(payment.receipt["items"])
+                        for index in previous)):
+                raise GuardViolation("refund_read")
+            if selected.intersection(previous):
+                raise GuardViolation("refund_lines")
 
     async def _external_refunds(self, session, order, payment):
         refunds: dict[str, Decimal] = {}
@@ -393,7 +409,7 @@ class RulesGuard:
                 for row in page["items"]:
                     if row["payment_id"] != payment.payment_id or not row["id"]:
                         raise ValueError("Unexpected refund record")
-                    if row["status"] != "canceled":
+                    if self.refund_status_of(row) != OperationStatus.CANCELED:
                         refunds[row["id"]] = parse_amount(row["amount"])
                 cursor = page.get("next_cursor")
                 if not cursor:
@@ -404,6 +420,13 @@ class RulesGuard:
                 filters["next_cursor"] = cursor
         except (MCPError, KeyError, ValueError, DecimalException, TypeError):
             raise GuardViolation("refund_read") from None
+
+    @staticmethod
+    def refund_status_of(result: dict) -> OperationStatus:
+        status = result.get("status")
+        if status not in (OperationStatus.PENDING, OperationStatus.SUCCEEDED, OperationStatus.CANCELED):
+            raise MCPError("Unexpected refund status")
+        return OperationStatus(status)
 
     @staticmethod
     def status_of(result: dict) -> OperationStatus:
@@ -424,7 +447,7 @@ class RulesGuard:
                 raise ValueError("Invalid ID")
             if parse_amount(raw["amount"]) != expected:
                 raise ValueError("Invalid provider amount")
-            status = cls.status_of(raw)
+            status = cls.refund_status_of(raw) if tool == "create_refund" else cls.status_of(raw)
             url = cls.checkout_url(raw)
             if status == OperationStatus.PENDING and mode in {"invoice", "link"} and not url:
                 raise ValueError("Missing payment URL")

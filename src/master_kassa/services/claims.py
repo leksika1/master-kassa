@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from master_kassa.db.models import Approval, Asset, Business, Client, PaymentOp, WorkOrder, now
+from master_kassa.db.models import Approval, Asset, Business, Client, PaymentOp, RefundOp, WorkOrder, now
 from master_kassa.db.repositories import approval_for_event, locked_order, notify
 from master_kassa.domain.states import ConsentType, Purpose
 from master_kassa.llm.claim_tools import ClaimTools
@@ -23,6 +23,15 @@ DECISIONS = {
     "reject": "Отказать по претензии",
     "review": "Нужна ручная проверка",
 }
+
+
+def refund_needs_warranty_decision(details):
+    coverage = details.get("line_warranties", {})
+    return details["decision"] in REFUNDS and (
+        not details.get("line_indexes")
+        or any(coverage.get(str(index), {}).get("within_warranty_window") is not True
+               for index in details["line_indexes"])
+    )
 
 
 class Claims:
@@ -78,7 +87,13 @@ class Claims:
             if proposal.decision in REFUNDS:
                 payment = tools.payments[proposal.payment_ref]
                 indexes = sorted(proposal.line_indexes or range(len(payment.receipt["items"])))
-                details.update(line_indexes=indexes, line_categories=tools.categories[payment.id])
+                categories = tools.categories[payment.id]
+                details.update(
+                    line_indexes=indexes, line_categories=categories,
+                    line_warranties=tools.line_warranties[payment.id],
+                    warranty_rules={category: self._rule(category) for category in set(categories.values())
+                                    if category in self.catalog.warranty},
+                )
                 async with self.sessions.begin() as session:
                     order = await session.get(WorkOrder, order_id)
                     try:
@@ -173,8 +188,6 @@ class Claims:
                 category = details["warranty_category"]
                 if category not in categories:
                     category = next((value for value in categories if value), None)
-                if category is None:
-                    raise FlowError("Для выбранных позиций не найдено правило гарантии.")
                 decision = "refund_full" if len(indexes) == len(payment.receipt["items"]) else "refund_partial"
                 claim.details = {
                     **details, **self._refund_details(amount, receipt), "version": version + 1,
@@ -189,7 +202,7 @@ class Claims:
         if denial:
             raise denial
 
-    async def approve(self, claim_id, version, action):
+    async def approve(self, claim_id, version, action, *, accept_warranty_exception=False):
         async with self.sessions.begin() as session:
             claim, order, _ = await self._owner_claim(session, claim_id, action.actor, version)
             details = claim.details
@@ -201,18 +214,45 @@ class Claims:
                 return None
 
             payment = await self._payment(session, claim, order)
-            event_key = f"claim:{claim.id}"
+            event_key = f"claim:{claim.id}:{version}"
             approval = await approval_for_event(session, order.id, ConsentType.OWNER_REFUND, event_key)
+            if approval is None and details["state"] == "approved":
+                legacy = await approval_for_event(session, order.id, ConsentType.OWNER_REFUND, f"claim:{claim.id}")
+                if legacy and legacy.details.get("version") == version:
+                    approval = legacy
             if approval is None:
+                if refund_needs_warranty_decision(details) and not accept_warranty_exception:
+                    raise FlowError("Явно подтвердите возврат по позициям с истёкшим или неизвестным сроком гарантии.")
                 approval = from_action(order, replace(action, event_key=event_key), ConsentType.OWNER_REFUND,
                                        Purpose.REFUND, Decimal(details["amount"]), claim_id=claim.id,
                                        version=version, payment_op_id=payment.id, line_indexes=details["line_indexes"],
+                                       warranty_exception=accept_warranty_exception,
                                        description=f"Возврат по претензии №{claim.id}, заказ №{order.id}")
                 session.add(approval)
                 claim.details = {**details, "state": "approved"}
                 RulesGuard._audit(session, "claim_approve", order.id, True, details["decision"])
         # Consent is durable before RulesGuard can reserve or send a refund.
-        return await self.refunds.issue(order.id, approval, payment)
+        try:
+            return await self.refunds.issue(order.id, approval, payment)
+        except GuardViolation as exc:
+            await self._reopen_if_unreserved(order.id, claim_id, approval.id, version, exc)
+            raise
+
+    async def _reopen_if_unreserved(self, order_id, claim_id, approval_id, version, denial):
+        async with self.sessions.begin() as session:
+            order = await locked_order(session, order_id)
+            claim = await session.get(Approval, claim_id)
+            if claim.details["version"] != version:
+                return
+            if await session.scalar(select(RefundOp.id).where(RefundOp.approval_id == approval_id)) is not None:
+                return
+            # Invalidate the consent under the same lock used by RulesGuard before exposing the new version.
+            approval = await session.get(Approval, approval_id)
+            approval.valid_until = now()
+            claim.details = {**claim.details, "state": "review", "version": version + 1, "owner_text": str(denial)}
+            business = await session.get(Business, order.business_id)
+            RulesGuard._audit(session, "claim_reopen", order.id, True, denial.reason)
+            await self._owner_cards(session, order, business, claim)
 
     async def reject(self, claim_id, version, action):
         async with self.sessions.begin() as session:

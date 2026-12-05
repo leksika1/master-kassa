@@ -106,7 +106,8 @@ async def main():
         dp.message.filter(F.chat.type == "private", F.from_user)
         dp.callback_query.filter(F.message.chat.type == "private")
         dp.errors.register(errors)
-        dp.include_routers(client.router, master.router, owner.router, claims.router)
+        dp.include_routers(client.router, master.router, owner.router)
+        claims.register_claims(dp)
         poller = Poller(sessions, guard, business.id, interval=settings.poll_seconds,
                         reminder_hours=settings.reminder_hours)
         tasks = [asyncio.create_task(poller.run()),

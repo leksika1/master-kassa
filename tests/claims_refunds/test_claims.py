@@ -4,13 +4,13 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, Router
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import SendMessage
 from aiogram.types import Update
 from sqlalchemy import select
 
-from master_kassa.bot.claims import ClaimAction, _order_buttons, router, select_order
+from master_kassa.bot.claims import ClaimAction, _order_buttons, register_claims, select_order
 from master_kassa.bot.notifications import Delivery, render
 from master_kassa.db.models import Approval, AuditLog, Notification, PaymentOp, RefundOp
 from master_kassa.domain.money import amount_json
@@ -337,9 +337,25 @@ async def test_dispatcher_routes_free_text_and_owner_button(setup):
 
     runtime = SimpleNamespace(orders=setup.orders, claims=setup.claims)
     dispatcher = Dispatcher(runtime=runtime)
-    dispatcher.include_router(router)
+    other_dialog_replies = []
+
+    async def is_other_dialog_reply(message, state, runtime):
+        return message.reply_to_message is not None and message.reply_to_message.message_id == 18
+
+    async def handle_other_dialog(message):
+        other_dialog_replies.append(message.text)
+
+    register_claims(dispatcher, other_dialog_active=is_other_dialog_reply)
+    other_router = Router()
+    other_router.message.register(handle_other_dialog)
+    dispatcher.include_router(other_router)
     sink = TelegramSink()
     async with Bot("123456:local-test", session=sink) as bot:
+        await dispatcher.feed_update(bot, Update.model_validate({
+            "update_id": 0, "message": {**message(CLIENT, 19, "Да, согласен"),
+                                        "reply_to_message": message(OWNER, 18, "Согласовать допработы?")},
+        }))
+        assert other_dialog_replies == ["Да, согласен"] and await proposal(setup) is None
         await dispatcher.feed_update(bot, Update.model_validate({
             "update_id": 1, "message": message(CLIENT, 20, "Стучит после ремонта"),
         }))

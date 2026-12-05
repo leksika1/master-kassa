@@ -7,11 +7,12 @@ import pytest
 from sqlalchemy import select
 
 from master_kassa.codifier import load_catalog
-from master_kassa.db.models import Base, PaymentOp
+from master_kassa.db.models import Base, PaymentOp, now
 from master_kassa.db.session import connect
 from master_kassa.llm.investigation import Investigation
 from master_kassa.llm.parser import EstimateParser
 from master_kassa.mcp.fake import FakeYooKassaMCP
+from master_kassa.mcp.types import MCPError
 from master_kassa.rules.consent import HumanAction
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.services.billing import Billing
@@ -30,6 +31,7 @@ def action(actor, number, text="Подтверждаю"):
 
 class RefundProvider(FakeYooKassaMCP):
     defer_refunds = False
+    lose_refund_response = False
 
     def __init__(self):
         super().__init__()
@@ -37,12 +39,18 @@ class RefundProvider(FakeYooKassaMCP):
 
     async def request(self, tool, arguments):
         self.requests.append((tool, arguments.copy()))
-        return await super().request(tool, arguments)
+        response = await super().request(tool, arguments)
+        if tool == "create_refund" and self.lose_refund_response:
+            raise MCPError("Refund accepted but response lost")
+        return response
 
     def _create_refund(self, args):
         if self.defer_refunds:
-            return self._object(self.refunds, args, "create_refund")
-        return super()._create_refund(args)
+            refund = self._object(self.refunds, args, "create_refund")
+        else:
+            refund = super()._create_refund(args)
+        refund["created_at"] = now().isoformat()
+        return refund
 
     def settle_refund(self, refund_id, status):
         refund = self.refunds[refund_id]

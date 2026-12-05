@@ -16,6 +16,18 @@ logger = logging.getLogger(__name__)
 PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы"}
 
 
+def _claim_card_parts(text: str):
+    # Each Unicode character needs at most two UTF-16 code units.
+    limit = 2000
+    while len(text) > limit:
+        end = text.rfind("\n", limit // 2, limit)
+        if end == -1:
+            end = limit
+        yield text[:end]
+        text = text[end:].lstrip("\n")
+    yield text
+
+
 def render(notification, fake: bool):
     order, data, kind = notification.work_order_id, notification.data, notification.kind
     subject = PURPOSES.get(data.get("purpose"), "заказ")
@@ -88,6 +100,18 @@ def render(notification, fake: bool):
             text += f" Фискальный документ №{data['fiscal']}."
         if data.get("message") and data["status"] == "succeeded":
             text += f"\n{data['message']}"
+    elif kind == "refund_manual":
+        text = (f"Проверьте возврат {price} вручную в ЮKassa. "
+                f"Код операции {data['operation_key']}.")
+        if data.get("claim_id"):
+            text = f"Претензия №{data['claim_id']}. {text}"
+    elif kind == "refund_receipt":
+        text = ("Чек возврата зарегистрирован." if data["status"] == "succeeded"
+                else "ЮKassa сообщила об ошибке регистрации чека возврата.")
+        if data.get("claim_id"):
+            text = f"Претензия №{data['claim_id']}. {text}"
+        if data.get("fiscal"):
+            text += f" Фискальный документ №{data['fiscal']}."
     else:
         raise ValueError("Unknown notification kind")
     return prefix + text, markup
@@ -135,6 +159,10 @@ class Delivery:
                             await self.bot.send_message(event.recipient, text)
                             text = "Позиции чека"
                         text += "\n" + line
+                elif event.kind == "claim_proposal":
+                    *parts, text = _claim_card_parts(text)
+                    for part in parts:
+                        await self.bot.send_message(event.recipient, part)
                 await self.bot.send_message(event.recipient, text, reply_markup=markup)
             except Exception as exc:
                 logger.warning("notification_failed id=%s type=%s", event.id, type(exc).__name__)

@@ -40,6 +40,7 @@ class ClaimTools:
         self.catalog, self.reported_at = catalog, reported_at
         self.payments = {}
         self.categories = {}
+        self.line_warranties = {}
         self.order_read = False
         self.warranty_read = False
         self.payment_reads = {}
@@ -107,19 +108,26 @@ class ClaimTools:
                     warranty_start = None
                 self.payments[payment.id] = payment
                 self.categories[payment.id] = category_map = {}
+                self.line_warranties[payment.id] = warranties = {}
                 receipt_lines = []
                 for index, item in enumerate(items):
                     catalog_item = catalog_items.get(lines[index].code) if mapped else None
                     category = catalog_item.category if catalog_item else None
                     category_map[index] = category
                     rule = self.catalog.warranty.get(category)
-                    within_window = None
-                    if rule and warranty_start is not None:
-                        start = utc(warranty_start)
-                        within_window = start <= self.reported_at <= start + timedelta(days=rule.days)
+                    start = utc(warranty_start) if warranty_start is not None else None
+                    end = start + timedelta(days=rule.days) if rule and start is not None else None
+                    warranty = {
+                        "category": category,
+                        "warranty_days": rule.days if rule else None,
+                        "warranty_start": start.isoformat() if start else None,
+                        "warranty_end": end.isoformat() if end else None,
+                        "within_warranty_window": start <= self.reported_at <= end if end else None,
+                        "description": item["description"],
+                    }
+                    warranties[str(index)] = warranty
                     receipt_lines.append({
-                        "index": index, "description": item["description"], "category": category,
-                        "within_warranty_window": within_window,
+                        "index": index, **warranty,
                     })
                 result.append({
                     "payment_ref": payment.id, "purpose": payment.purpose, "local_status": payment.status,

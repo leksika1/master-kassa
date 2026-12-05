@@ -7,6 +7,8 @@ line indexes and the dates. Get the warranty rules. For a relevant payment, read
 status, its refund history (repeat until has_more is false), and its receipts.
 Use the dates and actual warranty conditions to decide whether a refund, redo, or rejection
 is warranted. Explain uncertainty and distinguish customer reports from confirmed facts.
+Check the warranty window for each selected line. A rule for one category does not cover
+other lines. An expired or unknown window requires an explicit owner decision.
 When the evidence is insufficient to confirm a defect, prefer a recheck at the shop.
 
 Return one JSON object with these fields and no other fields:

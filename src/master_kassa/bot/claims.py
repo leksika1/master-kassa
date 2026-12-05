@@ -6,13 +6,12 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from master_kassa.rules.consent import HumanAction
-from master_kassa.services.claims import DECISIONS
+from master_kassa.services.claims import DECISIONS, refund_needs_warranty_decision
 from master_kassa.services.orders import FlowError
 
 from .common import action_of
 from .texts import money
 
-router = Router(name="claims")
 PAGE_SIZE = 8
 
 
@@ -35,27 +34,46 @@ def proposal_card(data):
         f"Предложение: {DECISIONS[data['decision']]}",
         data["owner_text"],
     ]
+    coverage = data.get("line_warranties")
     rule = data.get("warranty")
-    if rule:
-        text.append(f"Гарантия ({rule['category']}, {rule['days']} дн.): {rule['conditions']}")
-    else:
+    if rule and not coverage:
+        text.append(f"Гарантия по основанию предложения ({rule['category']}, {rule['days']} дн.): {rule['conditions']}")
+    elif not coverage:
         text.append("Гарантийное основание не определено.")
     if data.get("amount"):
         text.append(f"Сумма возврата: {money(data['amount'])}")
         if data["exceeds_threshold"]:
             text.append("Сумма выше порога из настроек сервиса.")
-        lines = data["lines"]
-        text.extend(f"• {line}" for line in lines[:8])
-        if len(lines) > 8:
-            text.append(f"Ещё {len(lines) - 8} поз. Список доступен по кнопке «Изменить».")
+    if coverage:
+        selected = [coverage[str(index)] for index in data["line_indexes"]]
+        rules = data.get("warranty_rules", {})
+        for category in dict.fromkeys(line["category"] for line in selected):
+            terms = rules.get(category)
+            if terms:
+                text.append(f"Гарантия ({category}, {terms['days']} дн.): {terms['conditions']}")
+        text.append("Срок гарантии по выбранным позициям")
+        for line in selected:
+            covered = line["within_warranty_window"]
+            status = "В пределах срока" if covered is True else "Вне срока" if covered is False else "Срок неизвестен"
+            category = line["category"] or "категория неизвестна"
+            period = f", {line['warranty_days']} дн." if line["warranty_days"] is not None else ""
+            if line["warranty_end"]:
+                period += f", {line['warranty_start'][:10]} — {line['warranty_end'][:10]}"
+            text.append(f"• {line['description']} — {status} ({category}{period})")
+    elif data.get("lines"):
+        text.extend(f"• {line} — срок неизвестен" for line in data["lines"])
     ref, version = data["claim_id"], data["version"]
-    buttons = []
+    buttons, rows = [], []
     if data["state"] == "proposed":
-        buttons.append(_button("Подтвердить", "approve", ref, version))
+        if refund_needs_warranty_decision(data):
+            text.append("Для возврата по этим позициям требуется отдельное решение владельца.")
+            rows.append([_button("Подтвердить с исключением", "exception", ref, version)])
+        else:
+            buttons.append(_button("Подтвердить", "approve", ref, version))
     if data.get("payment_ref"):
         buttons.append(_button("Изменить", "edit", ref, version))
     buttons.append(_button("Отклонить", "reject", ref, version))
-    return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=[buttons])
+    return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=[*rows, buttons])
 
 
 def _navigation(verb, ref, version, page, count):
@@ -95,7 +113,6 @@ async def _submit(message, runtime, order_id, actor, source, complaint):
     await message.answer(f"Претензия №{claim_id} по заказу №{order_id} передана на рассмотрение.")
 
 
-@router.message(Command("claim"))
 async def claim_command(message, command, state, runtime):
     if not command.args:
         await message.answer("Опишите проблему обычным сообщением. Если знаете номер заказа, укажите его.")
@@ -109,12 +126,10 @@ async def _customer_text(message, runtime):
     return actor not in business.owner_tg_ids and actor not in business.master_tg_ids
 
 
-@router.message(F.text, ~F.text.startswith("/"), _customer_text)
 async def client_text(message, state, runtime):
     await _start(message, state, runtime, message.text)
 
 
-@router.callback_query(ClaimAction.filter(F.verb.in_({"order", "orders"})))
 async def select_order(callback, callback_data, state, runtime):
     pending = (await state.get_data()).get("claim_intake")
     if not pending or pending["message_id"] != callback_data.ref:
@@ -150,7 +165,6 @@ def _edit_card(items, selected, ref, version, page):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.callback_query(ClaimAction.filter(F.verb.in_({"edit", "toggle", "lines", "save"})))
 async def edit_refund(callback, callback_data, state, runtime):
     ref, version, verb, value = (callback_data.ref, callback_data.version, callback_data.verb,
                                  callback_data.value)
@@ -184,7 +198,6 @@ async def edit_refund(callback, callback_data, state, runtime):
     await callback.message.edit_reply_markup(reply_markup=_edit_card(items, selected, ref, version, page))
 
 
-@router.callback_query(ClaimAction.filter(F.verb.in_({"approve", "reject"})))
 async def decide(callback, callback_data, runtime):
     ref, version = callback_data.ref, callback_data.version
     await callback.answer()
@@ -192,7 +205,28 @@ async def decide(callback, callback_data, runtime):
         await runtime.claims.reject(ref, version, action_of(callback, "Отклонить предложение"))
         status = "Предложение отклонено."
     else:
-        await runtime.claims.approve(ref, version, action_of(callback, "Подтвердить предложение"))
+        exception = callback_data.verb == "exception"
+        label = "Подтвердить с исключением по сроку гарантии" if exception else "Подтвердить предложение"
+        await runtime.claims.approve(ref, version, action_of(callback, label), accept_warranty_exception=exception)
         status = "Решение принято."
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(status)
+
+
+async def claim_text_available(message, state, runtime, other_dialog_active=None):
+    if await state.get_state() is not None:
+        return False
+    return other_dialog_active is None or not await other_dialog_active(message, state, runtime)
+
+
+def register_claims(dp, *, other_dialog_active=None):
+    async def standalone_text(message, state, runtime):
+        return await claim_text_available(message, state, runtime, other_dialog_active)
+
+    router = Router(name="claims")
+    router.message.register(claim_command, Command("claim"))
+    router.message.register(client_text, F.text, ~F.text.startswith("/"), standalone_text, _customer_text)
+    router.callback_query.register(select_order, ClaimAction.filter(F.verb.in_({"order", "orders"})))
+    router.callback_query.register(edit_refund, ClaimAction.filter(F.verb.in_({"edit", "toggle", "lines", "save"})))
+    router.callback_query.register(decide, ClaimAction.filter(F.verb.in_({"approve", "exception", "reject"})))
+    dp.include_router(router)

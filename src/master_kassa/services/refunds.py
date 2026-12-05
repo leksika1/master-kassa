@@ -31,7 +31,7 @@ class Refunds:
             if payment is None or payment.work_order_id != order.id:
                 raise GuardViolation("refund_payment")
             amount, receipt = refund_lines(payment, indexes)
-            await self.guard.check_refund_balance(session, order, payment, amount)
+            await self.guard.check_refund_balance(session, order, payment, amount, indexes)
         except GuardViolation as exc:
             self.guard._audit(session, "refund_preview", order.id, False, exc.reason)
             raise
