@@ -4,6 +4,8 @@ from collections.abc import Callable
 from openai import AsyncOpenAI, BadRequestError, OpenAIError
 from pydantic import SecretStr
 
+from master_kassa.http import openai_http_client
+
 
 class EmptyToolTurn(ValueError):
     pass
@@ -11,9 +13,10 @@ class EmptyToolTurn(ValueError):
 
 class ChatCompletions:
     def __init__(self, key: SecretStr, base_url: str | None, model: str,
-                 redact: Callable[[str], str] = lambda value: value):
+                 redact: Callable[[str], str] = lambda value: value, *, proxy: SecretStr | None = None):
         self._client = AsyncOpenAI(
-            api_key=key.get_secret_value(), base_url=base_url, timeout=35, max_retries=1
+            api_key=key.get_secret_value(), base_url=base_url, timeout=35, max_retries=1,
+            http_client=openai_http_client(proxy),
         )
         self.model = model
         self._redact = redact

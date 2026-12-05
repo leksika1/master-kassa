@@ -63,7 +63,7 @@ class YooKassaMCP:
 
     @staticmethod
     def _sse_http(headers=None, timeout=None, auth=None):
-        return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, follow_redirects=False)
+        return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth, follow_redirects=False, trust_env=False)
 
     def _scrub(self, payload: dict) -> dict:
         token = self._token.get_secret_value()

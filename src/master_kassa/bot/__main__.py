@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import ErrorEvent, Message
+from pydantic import ValidationError
 
 from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
@@ -28,6 +29,7 @@ from master_kassa.workers.poller import Poller
 
 from . import claims, client, extra_work, master, owner, owner_qa
 from .notifications import Delivery
+from .session import ProxiedTelegramSession
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +103,23 @@ def start_runtime_tasks(settings, runtime, dispatcher, delivery):
     return tasks
 
 
+def load_settings() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False, include_context=False, include_url=False):
+            if error["loc"] in {("telegram_proxy",), ("llm_proxy",)}:
+                raise SystemExit(f"{error['loc'][0].upper()}: {error['msg']}") from None
+        raise
+
+
+def build_bot(settings: Settings) -> Bot:
+    session = ProxiedTelegramSession(settings.telegram_proxy) if settings.telegram_proxy else None
+    return Bot(settings.telegram_bot_token.get_secret_value(), session=session)
+
+
 async def main():
-    settings = Settings()
+    settings = load_settings()
     if settings.telegram_bot_token is None:
         raise SystemExit("Укажите TELEGRAM_BOT_TOKEN. Для локального демо без токенов запустите scripts/demo_seed.py.")
     if not settings.master_tg_ids:
@@ -129,14 +146,19 @@ async def main():
                 token = settings.yookassa_mcp_token
                 return value.replace(token.get_secret_value(), "[redacted]") if token else value
 
-            chat = ChatCompletions(settings.llm_api_key, settings.llm_base_url, settings.llm_model, redact)
+            chat = ChatCompletions(
+                settings.llm_api_key, settings.llm_base_url, settings.llm_model, redact, proxy=settings.llm_proxy,
+            )
             exit_stack.push_async_callback(chat.close)
         if settings.stt_mode == "api":
-            stt = ApiTranscriber(settings.stt_api_key, settings.stt_base_url, settings.stt_model or "whisper-1")
+            stt = ApiTranscriber(
+                settings.stt_api_key, settings.stt_base_url, settings.stt_model or "whisper-1",
+                proxy=settings.llm_proxy,
+            )
             exit_stack.push_async_callback(stt.close)
         else:
             stt = LocalWhisper(settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type)
-        bot = await exit_stack.enter_async_context(Bot(settings.telegram_bot_token.get_secret_value()))
+        bot = await exit_stack.enter_async_context(build_bot(settings))
         # Prove the bot is reachable before starting background work.
         profile = await bot.me()
         return_url = (settings.payment_return_url if settings.payment_return_url != "https://t.me/"

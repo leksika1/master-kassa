@@ -5,6 +5,8 @@ from typing import Protocol
 from openai import AsyncOpenAI, OpenAIError
 from pydantic import SecretStr
 
+from master_kassa.http import openai_http_client
+
 
 class TranscriptionError(ValueError):
     pass
@@ -39,8 +41,11 @@ class LocalWhisper:
 
 
 class ApiTranscriber:
-    def __init__(self, key: SecretStr, base_url: str | None, model: str):
-        self._client = AsyncOpenAI(api_key=key.get_secret_value(), base_url=base_url, timeout=60)
+    def __init__(self, key: SecretStr, base_url: str | None, model: str, *, proxy: SecretStr | None = None):
+        self._client = AsyncOpenAI(
+            api_key=key.get_secret_value(), base_url=base_url, timeout=60,
+            http_client=openai_http_client(proxy),
+        )
         self.model = model
 
     async def close(self):

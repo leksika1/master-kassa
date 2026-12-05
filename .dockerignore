@@ -4,4 +4,6 @@
 materials
 **/__pycache__
 .pytest_cache
+.build-tmp
+**/*.egg-info
 *.sqlite3

@@ -1,6 +1,7 @@
 from datetime import time
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -8,7 +9,9 @@ from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_ignore_empty=True, extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_ignore_empty=True, extra="ignore", hide_input_in_errors=True,
+    )
 
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://master_kassa@127.0.0.1:5432/master_kassa"
@@ -20,6 +23,7 @@ class Settings(BaseSettings):
     owner_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     master_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     telegram_bot_token: SecretStr | None = None
+    telegram_proxy: SecretStr | None = None
     mcp_mode: Literal["real", "fake"] = "fake"
     yookassa_mcp_token: SecretStr | None = None
     mcp_timeout_seconds: float = Field(default=12, gt=0, le=120)
@@ -29,6 +33,7 @@ class Settings(BaseSettings):
     llm_base_url: str | None = None
     llm_api_key: SecretStr | None = None
     llm_model: str | None = None
+    llm_proxy: SecretStr | None = None
     stt_mode: Literal["local", "api"] = "local"
     stt_base_url: str | None = None
     stt_api_key: SecretStr | None = None
@@ -39,6 +44,24 @@ class Settings(BaseSettings):
     reminder_hours: float = Field(default=24, gt=0)
     owner_digest_enabled: bool = False
     owner_digest_time: time = time(9)
+
+    @field_validator("telegram_proxy", "llm_proxy")
+    @classmethod
+    def validate_proxy(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw_url = value.get_secret_value()
+        try:
+            url = urlsplit(raw_url)
+            port = url.port
+        except ValueError:
+            raise ValueError("Proxy URL must have a valid host and port") from None
+        if url.scheme not in {"http", "https", "socks5"}:
+            raise ValueError("Proxy scheme must be http://, https:// or socks5://")
+        if (not url.hostname or not port or url.path not in ("", "/") or url.query or url.fragment
+                or any(char.isspace() for char in raw_url)):
+            raise ValueError("Proxy URL must contain a host and port, without a path, query or fragment")
+        return value
 
     @field_validator("owner_digest_time")
     @classmethod

@@ -42,6 +42,8 @@ RulesGuard сверяет сумму и чек с выполненными ра�
 
 ## Запуск
 
+Для production: [развёртывание в Dokploy через GitHub Actions](docs/deploy.md).
+
 Python 3.12 или новее. Команды для PowerShell из папки проекта.
 
 ```powershell
