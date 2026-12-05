@@ -11,11 +11,13 @@ from master_kassa.config import Settings
 from master_kassa.db.session import connect
 from master_kassa.llm.client import ChatCompletions
 from master_kassa.llm.investigation import Investigation
+from master_kassa.llm.owner_agent import OwnerChatAdapter
 from master_kassa.llm.parser import EstimateParseError, EstimateParser
 from master_kassa.mcp.arguments import ToolArguments
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.rules.errors import GuardViolation
+from master_kassa.services.analytics import Analytics
 from master_kassa.services.billing import Billing
 from master_kassa.services.claims import Claims
 from master_kassa.services.extra_work_payments import ExtraWorkGuard, ExtraWorkPoller
@@ -24,7 +26,7 @@ from master_kassa.services.refunds import Refunds
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
 from master_kassa.workers.poller import Poller
 
-from . import claims, client, extra_work, master, owner
+from . import claims, client, extra_work, master, owner, owner_qa
 from .notifications import Delivery
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,9 @@ def build_dispatcher(runtime: Runtime, chat) -> Dispatcher:
     dp.include_routers(client.build_router(), master.build_router(), owner.build_router())
     extra_work.register_extra_work(dp, runtime.billing, chat)
     claims.register_claims(dp)
+    orders = runtime.orders
+    analytics = Analytics(orders.sessions, orders.business_id, orders.catalog)
+    owner_qa.register_owner_qa(dp, analytics, runtime.billing.guard, OwnerChatAdapter(chat) if chat is not None else None)
     return dp
 
 
@@ -86,6 +91,14 @@ async def build_runtime(settings, sessions, catalog, transport, chat, stt, bot, 
                                      reminder_hours=settings.reminder_hours)
     delivery = Delivery(sessions, business.id, bot, fake=fake is not None)
     return runtime, dp, delivery
+
+
+def start_runtime_tasks(settings, runtime, dispatcher, delivery):
+    tasks = [asyncio.create_task(runtime.poller.run()), asyncio.create_task(delivery.run())]
+    digest_task = owner_qa.start_owner_digest(settings, dispatcher["owner_qa"].analytics, delivery.bot)
+    if digest_task is not None:
+        tasks.append(digest_task)
+    return tasks
 
 
 async def main():
@@ -131,7 +144,7 @@ async def main():
         runtime, dp, delivery = await build_runtime(
             settings, sessions, catalog, transport, chat, stt, bot, return_url=return_url,
         )
-        tasks = [asyncio.create_task(runtime.poller.run()), asyncio.create_task(delivery.run())]
+        tasks = start_runtime_tasks(settings, runtime, dp, delivery)
         try:
             await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
         finally:

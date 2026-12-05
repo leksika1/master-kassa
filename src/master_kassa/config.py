@@ -1,3 +1,4 @@
+from datetime import time
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -36,6 +37,15 @@ class Settings(BaseSettings):
     stt_compute_type: str = "default"
     poll_seconds: float = Field(default=5, gt=0)
     reminder_hours: float = Field(default=24, gt=0)
+    owner_digest_enabled: bool = False
+    owner_digest_time: time = time(9)
+
+    @field_validator("owner_digest_time")
+    @classmethod
+    def local_digest_time(cls, value: time) -> time:
+        if value.tzinfo is not None:
+            raise ValueError("Use local Moscow time without a timezone")
+        return value
 
     @property
     def database_connection_url(self) -> str:

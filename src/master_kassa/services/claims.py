@@ -227,6 +227,7 @@ class Claims:
                                        Purpose.REFUND, Decimal(details["amount"]), claim_id=claim.id,
                                        version=version, payment_op_id=payment.id, line_indexes=details["line_indexes"],
                                        warranty_exception=accept_warranty_exception,
+                                       reason=" ".join(claim.raw_text.split()),
                                        description=f"Возврат по претензии №{claim.id}, заказ №{order.id}")
                 session.add(approval)
                 claim.details = {**details, "state": "approved"}

@@ -209,7 +209,8 @@ class ExtraWork:
         for row in rows:
             if row.status == LineStatus.PROPOSED:
                 row.status = LineStatus.APPROVED
-        status(draft, "approved", consent_id=approval.id, mode=mode)
+        status(draft, "approved", consent_id=approval.id, mode=mode,
+               accepted_consent_id=draft.details.get("accepted_consent_id", approval.id))
 
     async def _offer(self, session, order, client, draft, rows, method, generated=None):
         version = draft.details.get("offer_version", 0) + 1

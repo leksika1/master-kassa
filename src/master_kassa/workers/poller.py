@@ -18,6 +18,7 @@ from master_kassa.mcp.types import MCPError
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.services.billing import card_key, schedule_link
 from master_kassa.services.orders import FlowError
+from master_kassa.services.payment_observation import checkout_metadata, record_payment_observation
 
 logger = logging.getLogger(__name__)
 TERMINAL_RECEIPTS = ("succeeded", "canceled")
@@ -174,6 +175,8 @@ class Poller:
                 operation.status == OperationStatus.SUCCEEDED and status != OperationStatus.SUCCEEDED
             ):
                 return
+            metadata = checkout_metadata(checkout or payment, invoice=bool(operation.invoice_id))
+            record_payment_observation(operation, status, {**payment, **metadata})
             if operation.receipt_status in TERMINAL_RECEIPTS:
                 return
             client = await session.get(Client, order.client_id)

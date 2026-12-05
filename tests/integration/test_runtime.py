@@ -1,10 +1,12 @@
+import asyncio
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot, Dispatcher
@@ -14,20 +16,24 @@ from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
 from sqlalchemy import select
 
-from master_kassa.bot.__main__ import Runtime, build_runtime
+from master_kassa.bot.__main__ import Runtime, build_runtime, start_runtime_tasks
 from master_kassa.bot.client import LimitInput
 from master_kassa.bot.keyboards import Action
 from master_kassa.bot.notifications import Delivery, render
 from master_kassa.config import Settings
-from master_kassa.db.models import Approval, Base, now
+from master_kassa.db.models import Approval, Base, Business, SavedPaymentMethod, now
 from master_kassa.db.session import connect
+from master_kassa.domain.states import ConsentType
 from master_kassa.llm.claim_tools import ClaimTools
 from master_kassa.llm.extra_work import EXPLANATION_SCHEMA, REPLY_SCHEMA
 from master_kassa.llm.parser import SCHEMA as ESTIMATE_SCHEMA
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.rules.consent import HumanAction
 from master_kassa.rules.guard import RulesGuard
+from master_kassa.services.analytics import BUSINESS_TIME, Period
 from master_kassa.services.claims import CLAIM
+from master_kassa.services.digest import DigestSchedule
+from master_kassa.services.extra_work import DRAFT
 from master_kassa.stt import LocalWhisper
 
 MASTER, CLIENT, OWNER, VISITOR = 11, 22, 33, 44
@@ -36,6 +42,7 @@ MASTER, CLIENT, OWNER, VISITOR = 11, 22, 33, 44
 class SharedChatStub:
     def __init__(self):
         self.typed_turns = False
+        self.propose_refund = False
         self.completions = []
         self.tool_rounds = []
 
@@ -51,10 +58,20 @@ class SharedChatStub:
         return '{"label": "yes", "confidence": 0.99, "selection": []}'
 
     async def tool_turn(self, messages, tools):
-        assert {tool["function"]["name"] for tool in tools} == {
+        names = {tool["function"]["name"] for tool in tools}
+        results = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+        if "unpaid" in names:
+            if not results:
+                self.tool_rounds.append([("unpaid", {"older_than_days": 3})])
+                return {"tool_calls": [{"id": "owner-1", "type": "function", "function": {
+                    "name": "unpaid", "arguments": '{"older_than_days":3}',
+                }}]}
+            self.tool_rounds.append([])
+            assert "m1.total_debt" in results[0]["metrics"]
+            return {"content": '{"metrics":["m1.total_debt"]}'}
+        assert names == {
             "get_order", "get_warranty", "get_payment", "get_refunds_list", "get_receipts",
         }
-        results = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
         content = None
         if not results:
             specs = [("get_order", {}), ("get_warranty", {})]
@@ -63,10 +80,14 @@ class SharedChatStub:
             specs = [(name, {"payment_ref": ref}) for name in ("get_payment", "get_refunds_list", "get_receipts")]
         else:
             specs = []
-            content = json.dumps({
+            proposal = {
                 "decision": "reject", "payment_ref": None, "line_indexes": [], "warranty_category": None,
                 "owner_text": "Предлагаю отклонить претензию.", "client_text": "Проверили обращение.",
-            })
+            }
+            if self.propose_refund:
+                proposal.update(decision="refund_full", payment_ref=results[0]["payments"][0]["payment_ref"],
+                                warranty_category="diagnostic", owner_text="Ошибка при диагностике.")
+            content = json.dumps(proposal)
         self.tool_rounds.append(specs)
         calls = [
             SimpleNamespace(id=f"call-{len(results)}-{index}", name=name, arguments=json.dumps(arguments))
@@ -146,12 +167,16 @@ class App:
         await self.runtime.orders.bind(order.order_token, CLIENT)
         return order
 
-    async def extra_offer(self):
+    async def paid_diagnostics(self, *, save_card=False):
         order = await self.order()
         await self.runtime.billing.diagnostics_ready(order.id, self.action(MASTER, "Диагностика готова"))
         payment = await self.runtime.billing.accept_checkout(order.id, self.action(CLIENT, "Оплатить диагностику"))
-        self.runtime.fake.pay(payment["id"], save_card=False)
+        self.runtime.fake.pay(payment["id"], save_card=save_card)
         await self.runtime.poller.tick()
+        return order
+
+    async def extra_offer(self, *, save_card=False):
+        order = await self.paid_diagnostics(save_card=save_card)
         revision, _, _ = await self.runtime.orders.propose(order.id, MASTER, [("LABOR_HOUR", Decimal(1))])
         await self.runtime.orders.confirm(order.id, revision, self.action(MASTER, "Подтвердить смету"))
         await self.runtime.orders.begin_work(order.id, MASTER)
@@ -190,16 +215,21 @@ async def app(settings, sessions, core_catalog):
         yield App(runtime, dispatcher, delivery, chat, telegram, count(1))
 
 
-async def test_runtime_starts_offline_with_shared_guard_and_renderer(settings, sessions, core_catalog):
-    async def unexpected_send(*args, **kwargs):
-        pytest.fail("Startup must not send a Telegram message")
+async def test_runtime_starts_offline_with_shared_guard_and_renderer(settings, sessions, core_catalog, monkeypatch):
+    settings = settings.model_copy(update={"owner_digest_enabled": True})
+    send_calls = []
 
-    telegram = SimpleNamespace(send_message=unexpected_send)
+    async def send_message(recipient, text):
+        send_calls.append((recipient, text))
+
+    telegram = SimpleNamespace(send_message=send_message)
     runtime, dispatcher, delivery = await build_runtime(
         settings, sessions, core_catalog, FakeYooKassaMCP(), SharedChatStub(), LocalWhisper(), telegram,
     )
     assert settings.telegram_bot_token is None
-    assert [router.name for router in dispatcher.sub_routers] == ["client", "master", "owner", "extra_work", "claims"]
+    assert [router.name for router in dispatcher.sub_routers] == [
+        "client", "master", "owner", "extra_work", "claims", "owner_qa",
+    ]
     assert set(dispatcher.resolve_used_update_types()) == {"message", "callback_query"}
     assert dispatcher["runtime"] is runtime
     guard = runtime.billing.guard
@@ -207,9 +237,28 @@ async def test_runtime_starts_offline_with_shared_guard_and_renderer(settings, s
     assert guard is runtime.claims.refunds.guard is runtime.poller.guard is dispatcher["extra"].guard
     assert runtime.poller.reconcile_for_owner.__self__ is runtime.poller
     assert delivery.renderer is render
+    owner_qa = dispatcher["owner_qa"]
+    assert owner_qa.analytics.business_id == runtime.orders.business_id
+    assert not send_calls
+
+    async def run_digest(schedule):
+        assert schedule.analytics is owner_qa.analytics
+        await schedule.tick(datetime(2026, 12, 5, 13, tzinfo=UTC))
+
     await runtime.poller.tick()
     await delivery.tick()
+    monkeypatch.setattr(DigestSchedule, "run", run_digest)
+    poller_run, delivery_run = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(runtime.poller, "run", poller_run)
+    monkeypatch.setattr(delivery, "run", delivery_run)
+    tasks = start_runtime_tasks(settings, runtime, dispatcher, delivery)
+    assert len(tasks) == 3
+    await asyncio.gather(*tasks)
+    poller_run.assert_awaited_once()
+    delivery_run.assert_awaited_once()
     assert not runtime.fake.calls
+    [(recipient, text)] = send_calls
+    assert recipient == OWNER and text.startswith("Сводка за 04.12.2026")
 
 
 async def test_extra_work_reply_cannot_open_claim(app):
@@ -256,6 +305,85 @@ async def test_standalone_customer_complaint_is_preserved(app):
     await app.message(CLIENT, "Когда забрал машину, снова появился стук")
     assert "Претензия" in app.telegram.messages[-1].text
     assert app.chat.tool_rounds and not app.chat.completions
+
+
+async def test_owner_and_claim_agents_use_the_same_shared_llm_client(app):
+    await app.order()
+    owner_qa = app.dispatcher["owner_qa"]
+    assert owner_qa.agent.chat.client is app.runtime.claims.investigator.chat.client is app.chat
+    await app.message(OWNER, "Кто не оплатил?")
+    assert "0,00 ₽" in app.telegram.messages[-1].text
+    assert app.chat.tool_rounds == [[("unpaid", {"older_than_days": 3})], []]
+    await app.message(CLIENT, "Стучит после ремонта")
+    assert "Претензия" in app.telegram.messages[-1].text
+    assert app.chat.tool_rounds[2] == [("get_order", {}), ("get_warranty", {})]
+    async with app.runtime.orders.sessions() as session:
+        claim = await session.scalar(select(Approval).where(Approval.type == CLAIM))
+    assert claim.details["decision"] == "reject"
+
+
+async def test_owner_question_router_leaves_dual_role_master_dialog_to_core(app):
+    async with app.runtime.orders.sessions.begin() as session:
+        business = await session.get(Business, app.runtime.orders.business_id)
+        business.master_tg_ids = [MASTER, OWNER]
+    await app.message(OWNER, "/new")
+    await app.message(OWNER, "Иван")
+    assert "Укажите телефон" in app.telegram.messages[-1].text
+    assert not app.chat.tool_rounds
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_extra_work_report_uses_only_the_accepted_offer_version(app, legacy):
+    order, _ = await app.extra_offer(save_card=True)
+    sessions = app.runtime.orders.sessions
+    async with sessions.begin() as session:
+        draft_id = await session.scalar(select(Approval.id).where(
+            Approval.type == DRAFT, Approval.work_order_id == order.id,
+        ))
+        card = await session.scalar(select(SavedPaymentMethod).where(SavedPaymentMethod.client_id == order.client_id))
+        card.payment_method_id = "replacement-card"
+    extra = app.dispatcher["extra"]
+    assert await extra.reply(order.id, draft_id, 1, app.action(CLIENT, "Согласен"), choice="yes") == "reoffered"
+    assert await extra.reply(order.id, draft_id, 2, app.action(CLIENT, "Согласен"), choice="yes") == "yes"
+    async with sessions.begin() as session:
+        first, second = (await session.scalars(select(Approval).where(
+            Approval.type == ConsentType.CLIENT_EXTRA, Approval.work_order_id == order.id,
+        ).order_by(Approval.id))).all()
+        assert (first.details["offer_version"], second.details["offer_version"]) == (1, 2)
+        first.created_at = datetime(2026, 12, 1, 12, tzinfo=UTC)
+        second.created_at = datetime(2026, 12, 2, 12, tzinfo=UTC)
+        draft = await session.get(Approval, draft_id)
+        assert draft.details["accepted_consent_id"] == second.id
+        if legacy:
+            draft.details = {key: value for key, value in draft.details.items() if key != "accepted_consent_id"}
+    analytics = app.dispatcher["owner_qa"].analytics
+    day_1, day_2, day_3 = (date(2026, 12, day) for day in range(1, 4))
+    assert (await analytics.extra_work(Period(day_1, day_2), "approved")).data["count"] == 0
+    accepted = await analytics.extra_work(Period(day_2, day_3), "approved")
+    assert accepted.data["count"] == 1 and accepted.data["total_rub"] == Decimal("700")
+
+
+async def test_refund_report_separates_defects_under_the_same_warranty(app):
+    app.chat.propose_refund = True
+    claims = app.runtime.claims
+    defects = ("При диагностике пропустили утечку антифриза.", "При диагностике не нашли шум подшипника.")
+    claim_ids = []
+    for defect in defects:
+        order = await app.paid_diagnostics()
+        claim_id = await claims.submit(order.id, app.action(CLIENT, defect))
+        result = await claims.approve(claim_id, 1, app.action(OWNER, "Подтвердить возврат"))
+        assert result["status"] == "succeeded"
+        claim_ids.append(claim_id)
+    async with app.runtime.orders.sessions() as session:
+        first, second = [await session.get(Approval, claim_id) for claim_id in claim_ids]
+        assert first.details["warranty"] == second.details["warranty"]
+        approvals = await session.scalars(select(Approval).where(Approval.type == ConsentType.OWNER_REFUND))
+        assert {approval.details["reason"] for approval in approvals} == set(defects)
+    today = now().astimezone(BUSINESS_TIME).date()
+    analytics = app.dispatcher["owner_qa"].analytics
+    report = await analytics.refunds_by_reason(Period(today - timedelta(days=1), today + timedelta(days=1)))
+    assert report.data["count"] == 2
+    assert {row["reason"]: row["count"] for row in report.data["reasons"]} == dict.fromkeys(defects, 1)
 
 
 @pytest.mark.parametrize("failing", [None, "payments", "refunds", "extra_payments"])

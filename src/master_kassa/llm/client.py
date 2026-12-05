@@ -5,6 +5,10 @@ from openai import AsyncOpenAI, BadRequestError, OpenAIError
 from pydantic import SecretStr
 
 
+class EmptyToolTurn(ValueError):
+    pass
+
+
 class ChatCompletions:
     def __init__(self, key: SecretStr, base_url: str | None, model: str,
                  redact: Callable[[str], str] = lambda value: value):
@@ -27,14 +31,36 @@ class ChatCompletions:
                 return [scrub(item) for item in value]
             return value
 
+        def scrub_json(value: str) -> str:
+            try:
+                return json.dumps(scrub(json.loads(value)), ensure_ascii=False)
+            except ValueError:
+                return self._redact(value)
+
+        safe_messages = scrub(messages)
+        for original, safe in zip(messages, safe_messages):
+            if original.get("role") == "tool" and isinstance(original.get("content"), str):
+                safe["content"] = scrub_json(original["content"])
+            for call, safe_call in zip(original.get("tool_calls") or (), safe.get("tool_calls") or ()):
+                function = call.get("function") or {}
+                if isinstance(function.get("arguments"), str):
+                    safe_call["function"]["arguments"] = scrub_json(function["arguments"])
+
         try:
             result = await self._client.chat.completions.create(
-                model=self._redact(self.model), messages=scrub(messages), tools=tools,
+                model=self._redact(self.model), messages=safe_messages, tools=tools, tool_choice="auto",
             )
             if result.choices:
-                return result.choices[0].message.model_dump(
-                    include={"content", "tool_calls"}, exclude_none=True,
-                )
+                reply = result.choices[0].message
+                turn = {"content": reply.content} if reply.content is not None else {}
+                if reply.tool_calls is not None:
+                    turn["tool_calls"] = [
+                        {"id": call.id, "type": "function",
+                         "function": {"name": call.function.name, "arguments": call.function.arguments}}
+                        for call in reply.tool_calls if call.type == "function"
+                    ]
+                return turn
+            raise EmptyToolTurn("Tool-calling provider unavailable")
         except OpenAIError:
             pass
         raise ValueError("Tool-calling provider unavailable")

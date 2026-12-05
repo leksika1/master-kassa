@@ -159,6 +159,7 @@ class PaymentOp(Operation, Base):
     limit_consent_id: Mapped[int | None] = mapped_column(ForeignKey("approvals.id"))
     mode: Mapped[str] = mapped_column(String(16))
     reconciled_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    provider_paid_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     reminded_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
 
 
