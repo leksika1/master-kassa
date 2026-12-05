@@ -5,6 +5,7 @@ from sqlalchemy import func, select
 
 from master_kassa.db.models import WorkOrder
 from master_kassa.domain.states import OperationStatus, OrderStatus
+from master_kassa.rules.consent import HumanAction
 from master_kassa.services.orders import FlowError
 
 async def owner_dashboard(message: Message, runtime):
@@ -34,10 +35,27 @@ async def reconcile_checkout(message: Message, command: CommandObject, runtime):
     await message.answer(text)
 
 
+async def reconcile_refund(message: Message, command: CommandObject, runtime):
+    business = await runtime.orders.business()
+    if message.from_user.id not in business.owner_tg_ids:
+        raise FlowError("Сверка доступна владельцу этого сервиса.")
+    parts = (command.args or "").split()
+    numbers = [parts[0], *parts[2].split(",")] if len(parts) == 3 else []
+    if (not 2 <= len(numbers) <= 101 or len(parts[1]) > 128
+            or any(not number.isascii() or not number.isdigit() or len(number) > 9 for number in numbers)):
+        raise FlowError("Формат: /reconcile_refund номер_платежа ID_возврата 1,2")
+    action = HumanAction(message.from_user.id, message.message_id, str(message.message_id), message.text)
+    await runtime.billing.guard.reconcile_external_refund(
+        business.id, int(numbers[0]), parts[1], [int(number) - 1 for number in numbers[1:]], action,
+    )
+    await message.answer("Позиции внешнего возврата записаны. Можно вернуться к претензии.")
+
+
 def build_router():
     router = Router(name="owner")
     router.message.register(owner_dashboard, Command("owner"))
     router.message.register(reconcile_checkout, Command("reconcile"))
+    router.message.register(reconcile_refund, Command("reconcile_refund"))
     return router
 
 

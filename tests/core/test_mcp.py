@@ -28,8 +28,9 @@ async def test_transport_retries_reads_but_never_reissues_writes(monkeypatch):
 
     monkeypatch.setattr(client, "_session", ready)
     assert await client.request("get_payment", {"id": "test"}) == {"status": "succeeded"}
-    with pytest.raises(MCPError, match="unavailable"):
+    with pytest.raises(MCPError, match="unavailable") as error:
         await client.request("create_payment", {})
+    assert type(error.value) is MCPError
     assert calls == ["get_payment", "get_payment", "create_payment"]
 
 

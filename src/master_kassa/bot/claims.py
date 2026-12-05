@@ -41,6 +41,8 @@ def proposal_card(data):
         f"Предложение: {DECISIONS[data['decision']]}",
         data["owner_text"],
     ]
+    if data.get("payment_label"):
+        text.append(f"Платёж {data['payment_label']}")
     coverage = data.get("line_warranties")
     rule = data.get("warranty")
     if rule and not coverage:
@@ -70,17 +72,21 @@ def proposal_card(data):
     elif data.get("lines"):
         text.extend(f"• {line} — срок неизвестен" for line in data["lines"])
     ref, version = data["claim_id"], data["version"]
+    payment_ref = data.get("payment_ref") or 0
     buttons, rows = [], []
     if data["state"] == "proposed":
         if refund_needs_warranty_decision(data):
             text.append("Для возврата по этим позициям требуется отдельное решение владельца.")
-            rows.append([_button("Подтвердить с исключением", "exception", ref, version)])
+            rows.append([_button(f"Возврат по №{payment_ref} с исключением", "exception", ref, version, payment_ref)])
         else:
-            buttons.append(_button("Подтвердить", "approve", ref, version))
+            label = f"Возврат по №{payment_ref}" if payment_ref else "Подтвердить"
+            buttons.append(_button(label, "approve", ref, version, payment_ref))
     if data.get("payment_ref"):
         buttons.append(_button("Изменить", "edit", ref, version))
     buttons.append(_button("Отклонить", "reject", ref, version))
-    return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=[*rows, buttons])
+    return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=[
+        *rows, buttons, [_button("Выбрать платёж", "payments", ref, version)],
+    ])
 
 
 def _navigation(verb, ref, version, page, count):
@@ -231,10 +237,32 @@ async def decide(callback, callback_data, runtime):
     else:
         exception = callback_data.verb == "exception"
         label = "Подтвердить с исключением по сроку гарантии" if exception else "Подтвердить предложение"
-        await runtime.claims.approve(ref, version, action_of(callback, label), accept_warranty_exception=exception)
+        await runtime.claims.approve(ref, version, action_of(callback, label), accept_warranty_exception=exception,
+                                     payment_ref=callback_data.value)
         status = "Решение принято."
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(status)
+
+
+async def select_refund_payment(callback, callback_data, runtime):
+    ref, version, verb, value = (callback_data.ref, callback_data.version, callback_data.verb, callback_data.value)
+    await callback.answer()
+    if verb == "pay":
+        await runtime.claims.select_payment(ref, version, action_of(callback, f"Выбрать платёж №{value}"), value)
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer("Платёж выбран. Откройте свежую карточку и выберите позиции.")
+        return
+    choices = await runtime.claims.payment_choices(ref, callback.from_user.id, version)
+    if not choices:
+        await callback.message.answer("По этому заказу нет успешных платежей.")
+        return
+    start = value * PAGE_SIZE
+    if not 0 <= start < len(choices):
+        raise FlowError("Страница платежей недоступна.")
+    rows = [[_button(label, "pay", ref, version, choice)] for choice, label in choices[start:start + PAGE_SIZE]]
+    await callback.message.answer("Выберите платёж для возврата:", reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=rows + _navigation("payments", ref, version, value, len(choices)),
+    ))
 
 
 async def claim_text_available(message, state, runtime, other_dialog_active=None):
@@ -254,5 +282,6 @@ def register_claims(dp, *, other_dialog_active=None):
     router.message.register(client_text, plain_text, standalone_text, _customer_text)
     router.callback_query.register(select_order_in_dialog, ClaimAction.filter(F.verb.in_({"order", "orders"})))
     router.callback_query.register(edit_refund, ClaimAction.filter(F.verb.in_({"edit", "toggle", "lines", "save"})))
+    router.callback_query.register(select_refund_payment, ClaimAction.filter(F.verb.in_({"payments", "pay"})))
     router.callback_query.register(decide, ClaimAction.filter(F.verb.in_({"approve", "exception", "reject"})))
     dp.include_router(router)

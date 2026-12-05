@@ -98,7 +98,9 @@ async def test_owner_approval_is_durable_and_duplicate_click_is_idempotent(setup
     notice = await proposal(setup)
     text, markup = render(notice, fake=True)
     assert "Гарантия" in text and "Сумма возврата" in text
-    assert [button.text for button in markup.inline_keyboard[0]] == ["Подтвердить", "Изменить", "Отклонить"]
+    assert [button.text for button in markup.inline_keyboard[0]] == [
+        f"Возврат по №{setup.payment.id}", "Изменить", "Отклонить",
+    ]
     with pytest.raises(FlowError, match="владельцу"):
         await setup.claims.approve(claim, 1, action(CLIENT, 21))
     before = setup.provider.request
@@ -194,6 +196,14 @@ async def test_prior_refunds_full_denied_and_valid_partial_equals_remaining(setu
     claim = await submit(setup)
     notice = await proposal(setup)
     assert notice.data["state"] == "review" and "остаток" in notice.data["owner_text"]
+    with pytest.raises(GuardViolation, match="сверить позиции"):
+        await setup.claims.change(claim, 1, action(OWNER, 20), [0])
+    async with setup.sessions() as session:
+        review = await session.scalar(select(Notification).where(Notification.kind == "external_refund_review"))
+        assert review.recipient == OWNER and review.data == {"payment_op_id": payment.id, "refund_id": "previous"}
+    with pytest.raises(GuardViolation, match="владельца"):
+        await setup.guard.reconcile_external_refund(setup.orders.business_id, payment.id, "previous", [1], action(CLIENT, 20))
+    await setup.guard.reconcile_external_refund(setup.orders.business_id, payment.id, "previous", [1], action(OWNER, 20))
     await setup.claims.change(claim, 1, action(OWNER, 21), [0])
     result = await setup.claims.approve(claim, 2, action(OWNER, 22))
     assert result["amount"]["value"] == "5175.00"

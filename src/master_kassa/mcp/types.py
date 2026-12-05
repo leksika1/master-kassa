@@ -63,5 +63,9 @@ class MCPError(RuntimeError):
     """The provider did not return a usable response."""
 
 
+class MCPNotSent(MCPError):
+    """The money-moving tool was never invoked."""
+
+
 class MCPTransport(Protocol):
     async def request(self, tool: ReadTool | WriteTool, arguments: dict) -> dict: ...

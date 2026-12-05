@@ -92,7 +92,8 @@ class Billing:
             return limit.consent_id if limit else 0
 
     async def set_limit(self, order_id: int, action: HumanAction, amount: Decimal, *,
-                        unlimited: bool = False, expected_version: int | None = None):
+                        unlimited: bool = False, expected_version: int | None = None,
+                        prompt_id: int | None = None):
         if not amount.is_finite() or not 0 <= amount <= MAX_AMOUNT or amount != rub(amount) or unlimited and amount:
             raise FlowError("Введите неотрицательную сумму с точностью до копеек.")
         async with self.sessions.begin() as session:
@@ -106,6 +107,8 @@ class Billing:
                 raise LimitOutdated("Настройки лимита уже изменились. Используйте новые кнопки.")
             grant = from_action(order, action, ConsentType.CLIENT_LIMIT, Purpose.EXTRA, amount,
                                 unlimited=unlimited)
+            if prompt_id is not None:
+                grant.details = {**grant.details, "prompt_id": prompt_id, "limit_version": expected_version}
             session.add(grant)
             await session.flush()
             if limit is None:

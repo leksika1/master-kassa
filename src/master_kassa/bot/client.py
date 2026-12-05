@@ -5,7 +5,7 @@ from aiogram import F, Router
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, ForceReply, Message
 
 from master_kassa.domain.states import OrderStatus, Purpose
 from master_kassa.services.billing import LimitOutdated
@@ -20,7 +20,8 @@ class LimitInput(StatesGroup):
 
 
 async def start(message: Message, command: CommandObject, state: FSMContext, runtime):
-    await state.clear()
+    if await state.get_state() != LimitInput.amount.state:
+        await state.clear()
     if not command.args:
         business = await runtime.orders.business()
         actor = message.from_user.id
@@ -92,9 +93,12 @@ async def change_limit(callback, state, runtime, verb, order_id, argument):
         if await runtime.billing.limit_version(order_id, actor) != expected_version:
             await show_limit(message, runtime, order_id, actor, "Эти кнопки устарели. Выберите лимит заново.")
         elif value == "custom":
+            prompt = await message.answer("Ответьте на это сообщение: введите лимит в рублях, например 2500 или 2500,50.",
+                                          reply_markup=ForceReply())
+            prompts = (await state.get_data()).get("limit_prompts", {})
+            prompts[str(prompt.message_id)] = {"order_id": order_id, "version": expected_version}
+            await state.update_data(limit_prompts=prompts)
             await state.set_state(LimitInput.amount)
-            await state.set_data({"order_id": order_id, "limit_version": expected_version})
-            await message.answer("Введите общий лимит в рублях. Например, 2500 или 2500,50.")
         else:
             await message.answer(
                 "Разрешить списывать с сохранённой карты за выполненные допработы без ограничения суммы?",
@@ -118,29 +122,42 @@ async def change_limit(callback, state, runtime, verb, order_id, argument):
         await runtime.billing.set_limit(order_id, action_of(callback, text), amount, unlimited=unlimited,
                                         expected_version=expected_version)
     except LimitOutdated as exc:
-        reply = str(exc)
-    await state.clear()
+        await show_limit(message, runtime, order_id, actor, str(exc))
+        return
+    prompts = (await state.get_data()).get("limit_prompts", {})
+    remaining = {key: binding for key, binding in prompts.items() if binding["order_id"] != order_id}
+    await state.update_data(limit_prompts=remaining)
+    if not remaining and await state.get_state() == LimitInput.amount.state:
+        await state.set_state(None)
     await show_limit(message, runtime, order_id, actor, reply)
 
 
 async def custom_limit(message: Message, state: FSMContext, runtime):
+    prompts = (await state.get_data()).get("limit_prompts", {})
+    prompt_id = message.reply_to_message.message_id if message.reply_to_message else None
+    binding = prompts.get(str(prompt_id))
+    if binding is None:
+        raise FlowError("Ответьте на сообщение бота с запросом суммы лимита для нужного заказа.")
     value = message.text.strip()
     if not re.fullmatch(r"\d{1,12}([.,]\d{1,2})?", value):
         raise FlowError("Введите сумму в рублях, например 2500 или 2500,50.")
     amount = Decimal(value.replace(",", "."))
     text = (f"Разрешаю оплату выполненных допработ с сохранённой карты в пределах {money(amount)}."
             if amount else "Допработы только после отдельного согласования.")
-    data = await state.get_data()
-    order_id = data["order_id"]
+    order_id = binding["order_id"]
     reply = f"Лимит {money(amount)} сохранён."
     try:
         await runtime.billing.set_limit(
             order_id, message_action(message, text + f" Введено: {value}"), amount,
-            expected_version=data.get("limit_version", -1),
+            expected_version=binding["version"], prompt_id=prompt_id,
         )
     except LimitOutdated as exc:
         reply = str(exc)
-    await state.clear()
+    remaining = (await state.get_data()).get("limit_prompts", {})
+    remaining.pop(str(prompt_id), None)
+    await state.update_data(limit_prompts=remaining)
+    if not remaining:
+        await state.set_state(None)
     await show_limit(message, runtime, order_id, message.from_user.id, reply)
 
 

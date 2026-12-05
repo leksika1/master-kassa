@@ -11,7 +11,7 @@ from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import SecretStr
 
-from .types import MCPError, READ_TOOLS, ReadTool, WriteTool
+from .types import MCPError, MCPNotSent, READ_TOOLS, ReadTool, WriteTool
 
 ENDPOINT = "https://mcp.yookassa.ru/hackathon"
 
@@ -80,8 +80,10 @@ class YooKassaMCP:
     async def request(self, tool: ReadTool | WriteTool, arguments: dict) -> dict:
         attempts = self.read_attempts if tool in READ_TOOLS else 1
         for attempt in range(attempts):
+            invoked = False
             try:
                 async with self._session() as session:
+                    invoked = True
                     response = await session.call_tool(
                         tool, arguments, read_timeout_seconds=timedelta(seconds=self.timeout)
                     )
@@ -102,6 +104,8 @@ class YooKassaMCP:
                         raise MCPError("MCP response is not an object")
                     return self._scrub(payload)
             except Exception:
+                if tool not in READ_TOOLS and not invoked:
+                    raise MCPNotSent("MCP session unavailable before tool invocation") from None
                 if attempt + 1 < attempts:
                     await asyncio.sleep(min(0.25 * 2 ** attempt, 2))
         raise MCPError("MCP tool unavailable")

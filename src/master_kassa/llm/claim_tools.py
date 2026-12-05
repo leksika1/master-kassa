@@ -4,7 +4,7 @@ from decimal import DecimalException
 
 from sqlalchemy import select
 
-from master_kassa.db.models import EstimateLine, PaymentOp, WorkOrder, utc
+from master_kassa.db.models import Approval, EstimateLine, PaymentOp, WorkOrder, utc
 from master_kassa.db.repositories import order_lines, snapshot
 from master_kassa.domain.money import parse_amount
 from master_kassa.domain.receipt import receipt_for
@@ -86,60 +86,72 @@ class ClaimTools:
             order = await session.get(WorkOrder, self.order_id)
             if order is None or order.business_id != self.business_id:
                 raise ValueError("Unknown order")
-            payments = await session.scalars(select(PaymentOp).where(
-                PaymentOp.work_order_id == order.id,
-            ).order_by(PaymentOp.id))
-            result = []
-            catalog_items = self.catalog.by_code
-            for payment in payments:
-                if not payment.payment_id:
-                    continue
-                lines = await order_lines(session, order.id, EstimateLine.approval_id == payment.master_approval_id)
-                items = payment.receipt["items"]
-                mapped = bool(lines) and receipt_for(
-                    [snapshot(line) for line in lines], payment.receipt["customer"],
-                    payment.receipt["tax_system_code"],
-                )["items"] == items
-                warranty_start = order.done_at
-                if payment.purpose == Purpose.DIAGNOSTICS:
-                    warranty_start = order.diagnostics_done_at
-                elif payment.purpose == Purpose.EXTRA:
-                    # Completion has no timestamp on extra lines. The charge is issued after completion.
-                    warranty_start = None
-                self.payments[payment.id] = payment
-                self.categories[payment.id] = category_map = {}
-                self.line_warranties[payment.id] = warranties = {}
-                receipt_lines = []
-                for index, item in enumerate(items):
-                    catalog_item = catalog_items.get(lines[index].code) if mapped else None
-                    category = catalog_item.category if catalog_item else None
-                    category_map[index] = category
-                    rule = self.catalog.warranty.get(category)
-                    start = utc(warranty_start) if warranty_start is not None else None
-                    end = start + timedelta(days=rule.days) if rule and start is not None else None
-                    warranty = {
-                        "category": category,
-                        "warranty_days": rule.days if rule else None,
-                        "warranty_start": start.isoformat() if start else None,
-                        "warranty_end": end.isoformat() if end else None,
-                        "within_warranty_window": start <= self.reported_at <= end if end else None,
-                        "description": item["description"],
-                    }
-                    warranties[str(index)] = warranty
-                    receipt_lines.append({
-                        "index": index, **warranty,
-                    })
-                result.append({
-                    "payment_ref": payment.id, "purpose": payment.purpose, "local_status": payment.status,
-                    "charge_created_at": utc(payment.created_at).isoformat(),
-                    "warranty_start": utc(warranty_start).isoformat() if warranty_start else None,
-                    "lines": receipt_lines,
+            return await self.load_order(session, order)
+
+    async def load_order(self, session, order):
+        if order.id != self.order_id or order.business_id != self.business_id:
+            raise ValueError("Unknown order")
+        payments = await session.scalars(select(PaymentOp).where(
+            PaymentOp.work_order_id == order.id,
+        ).order_by(PaymentOp.id))
+        completions = await session.scalars(select(Approval).where(
+            Approval.work_order_id == order.id, Approval.type == "extra_completion", Approval.purpose == Purpose.EXTRA,
+        ).order_by(Approval.created_at))
+        completed_at = {}
+        for completion in completions:
+            master_id = completion.details.get("master_approval_id")
+            if type(master_id) is int:
+                completed_at.setdefault(master_id, completion.created_at)
+        result = []
+        catalog_items = self.catalog.by_code
+        for payment in payments:
+            if not payment.payment_id:
+                continue
+            lines = await order_lines(session, order.id, EstimateLine.approval_id == payment.master_approval_id)
+            items = payment.receipt["items"]
+            mapped = bool(lines) and receipt_for(
+                [snapshot(line) for line in lines], payment.receipt["customer"],
+                payment.receipt["tax_system_code"],
+            )["items"] == items
+            warranty_start = order.done_at
+            if payment.purpose == Purpose.DIAGNOSTICS:
+                warranty_start = order.diagnostics_done_at
+            elif payment.purpose == Purpose.EXTRA:
+                warranty_start = completed_at.get(payment.master_approval_id)
+            self.payments[payment.id] = payment
+            self.categories[payment.id] = category_map = {}
+            self.line_warranties[payment.id] = warranties = {}
+            receipt_lines = []
+            for index, item in enumerate(items):
+                catalog_item = catalog_items.get(lines[index].code) if mapped else None
+                category = catalog_item.category if catalog_item else None
+                category_map[index] = category
+                rule = self.catalog.warranty.get(category)
+                start = utc(warranty_start) if warranty_start is not None else None
+                end = start + timedelta(days=rule.days) if rule and start is not None else None
+                warranty = {
+                    "category": category,
+                    "warranty_days": rule.days if rule else None,
+                    "warranty_start": start.isoformat() if start else None,
+                    "warranty_end": end.isoformat() if end else None,
+                    "within_warranty_window": start <= self.reported_at <= end if end else None,
+                    "description": item["description"],
+                }
+                warranties[str(index)] = warranty
+                receipt_lines.append({
+                    "index": index, **warranty,
                 })
-            self.order_read = True
-            return {
-                "order": order.id, "status": order.status, "created_at": utc(order.created_at).isoformat(),
-                "reported_at": self.reported_at.isoformat(), "payments": result,
-            }
+            result.append({
+                "payment_ref": payment.id, "purpose": payment.purpose, "local_status": payment.status,
+                "charge_created_at": utc(payment.created_at).isoformat(),
+                "warranty_start": utc(warranty_start).isoformat() if warranty_start else None,
+                "lines": receipt_lines,
+            })
+        self.order_read = True
+        return {
+            "order": order.id, "status": order.status, "created_at": utc(order.created_at).isoformat(),
+            "reported_at": self.reported_at.isoformat(), "payments": result,
+        }
 
     async def _warranty(self):
         self.warranty_read = True

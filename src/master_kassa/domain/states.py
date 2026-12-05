@@ -35,6 +35,7 @@ class LineStatus(StrEnum):
 
 class OperationStatus(StrEnum):
     RESERVED = "reserved"
+    NOT_SENT = "not_sent"
     UNKNOWN = "unknown"
     PENDING = "pending"
     SUCCEEDED = "succeeded"

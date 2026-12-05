@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from jsonschema import Draft202012Validator
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 
@@ -17,6 +19,7 @@ from master_kassa.config import Settings
 from master_kassa.db.models import AuditLog, ClientLimit, Notification, PaymentOp, WorkOrder
 from master_kassa.domain.states import Purpose
 from master_kassa.mcp.arguments import ToolArguments
+from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.mcp.types import MCPError
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.services.billing import LimitOutdated
@@ -95,7 +98,6 @@ async def test_unknown_payment_recovers_without_a_second_charge(core_db, core_ac
             result = await request(tool, args)
             core.fake.pay(result["id"])
             if known_id:
-                core.fake.payments[result["id"]].pop("description")
                 return {**result, "status": "invalid"}
             raise MCPError("lost response")
         return await request(tool, args)
@@ -113,6 +115,55 @@ async def test_unknown_payment_recovers_without_a_second_charge(core_db, core_ac
     assert (await notice(core, order.id, "paid_client")).data["fiscal"] == "1"
     assert core.fake.calls["create_payment"] == 1
     assert (core.fake.calls["get_payments_list"] == 0) is known_id
+
+
+@pytest.mark.parametrize("invoice", [False, True])
+async def test_final_review_foreign_candidate_does_not_settle_order(core_db, core_action, monkeypatch, invoice):
+    core = core_db
+    order = (await prepare_final(core, core_action))[0] if invoice else await new_order(core, core_action)
+    request = core.fake.request
+    target = "create_invoice" if invoice else "create_payment"
+
+    async def foreign_response(tool, args):
+        if tool == target:
+            foreign = await request(tool, {**args, "description": "Foreign", "metadata": {}})
+            core.fake.pay(foreign["id"])
+            return {**foreign, "status": "malformed"}
+        return await request(tool, args)
+
+    monkeypatch.setattr(core.fake, "request", foreign_response)
+    with pytest.raises(GuardViolation, match="не подтвердила"):
+        if invoice:
+            await core.billing.finish_work(order.id, core_action(MASTER, 4))
+        else:
+            await core.billing.diagnostics_ready(order.id, core_action(MASTER, 2))
+    await core.poller.tick()
+    transaction = await operation(core, order.id, Purpose.FINAL if invoice else Purpose.DIAGNOSTICS)
+    assert transaction.status == "unknown"
+    assert transaction.payment_id is None and transaction.invoice_id is None
+    assert transaction.candidate_provider_id in (core.fake.invoices if invoice else core.fake.payments)
+    assert (await notice(core, order.id, "owner_reconciliation")) is not None
+    assert await status(core, order.id) == ("done" if invoice else "accepted")
+
+
+async def test_final_review_failed_session_allows_a_payment_retry(core_db, core_action, monkeypatch):
+    core = core_db
+    order = await new_order(core, core_action)
+    transport = YooKassaMCP(SecretStr("offline"))
+
+    @asynccontextmanager
+    async def unavailable():
+        raise OSError("Connection refused before tool call")
+        yield
+
+    monkeypatch.setattr(transport, "_session", unavailable)
+    monkeypatch.setattr(core.guard, "_transport", transport)
+    with pytest.raises(GuardViolation):
+        await core.billing.diagnostics_ready(order.id, core_action(MASTER, 2))
+    assert (await operation(core, order.id)).status == "not_sent"
+    monkeypatch.setattr(core.guard, "_transport", core.fake)
+    assert (await core.billing.diagnostics_ready(order.id, core_action(MASTER, 3)))["status"] == "pending"
+    assert core.fake.calls["create_payment"] == 1
 
 
 async def test_ambiguous_correlation_preserves_reservation(core_db, core_action, monkeypatch):
