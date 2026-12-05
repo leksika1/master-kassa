@@ -1,0 +1,126 @@
+import json
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import select
+
+from master_kassa.db.models import AuditLog
+from master_kassa.llm.owner_agent import Call, NO_DATA, READ_ONLY, OwnerAgent, OwnerChatCompletions, Turn
+from master_kassa.services.analytics import Period
+from master_kassa.services.orders import FlowError
+from master_kassa.services.owner_qa import OwnerQA
+
+WEEK = {"start": "2026-11-29", "end": "2026-12-06"}
+NOVEMBER = {"start": "2026-11-01", "end": "2026-12-01"}
+DECEMBER = {"start": "2026-12-01", "end": "2027-01-01"}
+
+
+def use(tool, arguments):
+    return Turn(calls=(Call("call-1", tool, json.dumps(arguments)),))
+
+
+@pytest.mark.parametrize(("question", "tool", "arguments", "answer", "key", "value"), [
+    ("какие допработы клиенты отклонили за неделю?", "extra_work", {**WEEK, "status": "declined"},
+     "Клиенты отклонили 1 позицию на 900 ₽.", "count", 1),
+    ("сколько принесли допработы за ноябрь?", "revenue", {**NOVEMBER, "purpose": "extra"},
+     "Допработы принесли 3 456,78 ₽.", "total_rub", "3456.78"),
+    ("кто не оплатил больше 3 дней?", "unpaid", {"older_than_days": 3},
+     "Борис не оплатил 6 500 ₽ дольше 3 дней.", "count", 1),
+    ("за что возвращали деньги в этом месяце?", "refunds_by_reason", DECEMBER,
+     "По гарантии вернули 300 ₽.", "total_rub", "300.00"),
+    ("какой средний чек по диагностике?", "revenue", {**DECEMBER, "purpose": "diagnostics"},
+     "Средний чек по диагностике — 1 900 ₽.", "average_check_rub", "1900.00"),
+    ("сколько чеков не пробилось?", "get_receipts", DECEMBER,
+     "Отменён 1 чек, ещё 1 в обработке. Всего 2.", "problem_count", 2),
+])
+async def test_owner_examples(seed, stub_chat, at, question, tool, arguments, answer, key, value):
+    chat = stub_chat(use(tool, arguments), Turn(answer))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await owner.answer(101, question, at=at) == answer
+    trail, schema = chat.requests[-1]
+    assert trail[1]["content"] == question
+    assert trail[-1]["tool_call_id"] == "call-1"
+    assert json.loads(trail[-1]["content"])["data"][key] == value
+    assert tool in {entry["function"]["name"] for entry in schema}
+
+
+@pytest.mark.parametrize("invented", [
+    "Выручка 999999 ₽.", "Выручка 3,456 ₽.", "Выручка 3456,78 тыс. ₽.",
+    "Допработы дали три тысячи рублей.", "Выросло на 1%.", "Выручка -3456,78 ₽.",
+])
+async def test_hallucinated_numbers_use_deterministic_summary(seed, stub_chat, at, invented):
+    chat = stub_chat(use("revenue", {**NOVEMBER, "purpose": "extra"}), Turn(invented))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    result = await owner.answer(101, "Выручка", at=at)
+    period = Period(date(2026, 11, 1), date(2026, 12, 1))
+    assert result == (await seed.analytics.revenue(period, "extra")).text
+
+
+@pytest.mark.parametrize("tool", ["create_payment", "create_invoice", "create_refund", "sql"])
+async def test_non_read_tool_is_refused_and_audited(seed, stub_chat, at, tool):
+    chat = stub_chat(use(tool, {"amount": 500}), Turn("Готово"))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await owner.answer(101, "Сделай возврат", at=at) == READ_ONLY
+    trail, schema = chat.requests[-1]
+    assert tool not in {entry["function"]["name"] for entry in schema}
+    assert "Запрещено" in json.loads(trail[-1]["content"])["error"]
+    assert not seed.fake.calls
+    async with seed.sessions() as session:
+        audit = await session.scalar(select(AuditLog))
+        assert not audit.allowed
+        assert audit.reason == "read_tool_not_allowed"
+
+
+async def test_invalid_args_and_provider_failure_produce_no_invented_answer(seed, stub_chat, at):
+    seed.fake.fail_next.add("get_receipts")
+    chat = stub_chat(use("get_receipts", {**DECEMBER, "cursor": "forced"}),
+                     use("get_receipts", DECEMBER), Turn("0 чеков"))
+    assert await OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat)).answer(101, "Чеки", at=at) == NO_DATA
+    messages = [message for message in chat.requests[-1][0] if message["role"] == "tool"]
+    assert "Неверные параметры" in messages[0]["content"]
+    assert "Данные недоступны" in messages[1]["content"]
+    assert seed.fake.calls["get_receipts"] == 1
+
+
+async def test_no_tool_result_and_no_owner_permissions(seed, stub_chat, at):
+    chat = stub_chat(Turn("Нет неоплат"))
+    qa = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    with pytest.raises(FlowError, match="владельцу"):
+        await qa.answer(777, "Есть ли неоплаты?", at=at)
+    with pytest.raises(FlowError, match="владельцу"):
+        await qa.digest(777, at=at)
+    with pytest.raises(FlowError, match="владельцу"):
+        await qa.unpaid(777, at=at)
+    assert not chat.requests
+    assert await qa.answer(101, "Есть ли неоплаты?", at=at) == NO_DATA
+
+
+async def test_owner_can_ask_about_scheduled_reminders(seed, stub_chat, at):
+    chat = stub_chat(use("unpaid_reminders", DECEMBER), Turn("В очередь поставлено 1 напоминание клиенту."))
+    qa = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await qa.answer(101, "Были ли напоминания об оплате?", at=at) == "В очередь поставлено 1 напоминание клиенту."
+
+
+async def test_openai_compatible_adapter_sends_tool_schema_and_redacts_messages(monkeypatch):
+    token = 'example\\token"quoted'
+    chat = OwnerChatCompletions(SecretStr("stub-key"), None, "demo", lambda value: value.replace(token, "[redacted]"))
+    function = SimpleNamespace(name="get_receipts", arguments=json.dumps(DECEMBER))
+    reply = SimpleNamespace(content=None, tool_calls=[SimpleNamespace(type="function", function=function, id="c1")])
+    create = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=reply)]))
+    monkeypatch.setattr(chat._client.chat.completions, "create", create)
+    schema = [{"type": "function", "function": {"name": "get_receipts"}}]
+    try:
+        turn = await chat.tool_turn([
+            {"role": "user", "content": token},
+            {"role": "tool", "content": json.dumps({"summary": token}), "tool_call_id": "c1"},
+        ], schema)
+    finally:
+        await chat.close()
+    assert turn.calls == (Call("c1", "get_receipts", json.dumps(DECEMBER)),)
+    sent = create.await_args.kwargs
+    assert sent["tool_choice"] == "auto" and sent["tools"] == schema
+    assert sent["messages"][0]["content"] == "[redacted]"
+    assert json.loads(sent["messages"][1]["content"]) == {"summary": "[redacted]"}

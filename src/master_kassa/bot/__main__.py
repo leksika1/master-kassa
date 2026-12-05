@@ -9,18 +9,22 @@ from aiogram.types import ErrorEvent, Message
 from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
 from master_kassa.db.session import connect
-from master_kassa.llm.client import ChatCompletions
+from master_kassa.llm.owner_agent import OwnerAgent, OwnerChatCompletions
 from master_kassa.llm.parser import EstimateParseError, EstimateParser
 from master_kassa.mcp.fake import FakeYooKassaMCP
 from master_kassa.mcp.real import YooKassaMCP
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import RulesGuard
+from master_kassa.services.analytics import Analytics
 from master_kassa.services.billing import Billing
+from master_kassa.services.digest import DigestSchedule
 from master_kassa.services.orders import FlowError, Orders, bootstrap
+from master_kassa.services.owner_mcp import OwnerMCP
+from master_kassa.services.owner_qa import OwnerQA
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
 from master_kassa.workers.poller import Poller
 
-from . import client, master, owner
+from . import client, master, owner, owner_qa
 from .notifications import Delivery
 
 logger = logging.getLogger(__name__)
@@ -32,6 +36,7 @@ class Runtime:
     billing: Billing
     stt: SpeechToText
     fake: FakeYooKassaMCP | None
+    owner_qa: OwnerQA | None = None
 
 
 async def errors(event: ErrorEvent):
@@ -81,7 +86,7 @@ async def main():
                 token = settings.yookassa_mcp_token
                 return value.replace(token.get_secret_value(), "[redacted]") if token else value
 
-            chat = ChatCompletions(settings.llm_api_key, settings.llm_base_url, settings.llm_model, redact)
+            chat = OwnerChatCompletions(settings.llm_api_key, settings.llm_base_url, settings.llm_model, redact)
             exit_stack.push_async_callback(chat.close)
         if settings.stt_mode == "api":
             stt = ApiTranscriber(settings.stt_api_key, settings.stt_base_url, settings.stt_model or "whisper-1")
@@ -96,16 +101,24 @@ async def main():
         guard = RulesGuard(sessions, transport, return_url)
         business = await bootstrap(sessions, settings, catalog)
         orders = Orders(sessions, business.id, catalog, EstimateParser(chat))
-        runtime = Runtime(orders, Billing(orders, guard), stt, fake)
+        analytics = Analytics(sessions, business.id, catalog)
+        qa = OwnerQA(analytics, OwnerMCP(sessions, business.id, guard),
+                     OwnerAgent(chat) if chat is not None else None)
+        runtime = Runtime(orders, Billing(orders, guard), stt, fake, owner_qa=qa)
         dp = Dispatcher(runtime=runtime)
         dp.message.filter(F.chat.type == "private", F.from_user)
         dp.callback_query.filter(F.message.chat.type == "private")
         dp.errors.register(errors)
+        # Idle owner questions must reach this router before generic client text handlers.
+        dp.include_router(owner_qa.router)
         dp.include_routers(client.router, master.router, owner.router)
         poller = Poller(sessions, guard, business.id, interval=settings.poll_seconds,
                         reminder_hours=settings.reminder_hours)
         tasks = [asyncio.create_task(poller.run()),
                  asyncio.create_task(Delivery(sessions, business.id, bot, fake=fake is not None).run())]
+        if settings.owner_digest_enabled:
+            digest = DigestSchedule(analytics, bot.send_message, settings.owner_digest_time)
+            tasks.append(asyncio.create_task(digest.run()))
         try:
             await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
         finally:
