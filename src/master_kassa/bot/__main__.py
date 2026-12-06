@@ -4,6 +4,8 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import ErrorEvent, Message
 from pydantic import ValidationError
 
@@ -115,6 +117,9 @@ def load_settings() -> Settings:
 
 def build_bot(settings: Settings) -> Bot:
     session = ProxiedTelegramSession(settings.telegram_proxy) if settings.telegram_proxy else None
+    if settings.telegram_api_base:
+        session = session or AiohttpSession()
+        session.api = TelegramAPIServer.from_base(settings.telegram_api_base)
     return Bot(settings.telegram_bot_token.get_secret_value(), session=session)
 
 
@@ -139,6 +144,7 @@ async def main():
         exit_stack.push_async_callback(engine.dispose)
         transport = (FakeYooKassaMCP() if settings.mcp_mode == "fake" else YooKassaMCP(
             settings.yookassa_mcp_token, settings.mcp_timeout_seconds, settings.mcp_read_attempts,
+            endpoint=settings.mcp_url,
         ))
         chat = None
         if settings.llm_api_key is not None:

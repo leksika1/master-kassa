@@ -3,6 +3,7 @@ import logging
 from datetime import timedelta
 from decimal import Decimal
 
+from aiogram.exceptions import TelegramRetryAfter
 from sqlalchemy import select
 
 from master_kassa.db.models import Notification, PaymentOp, WorkOrder, now, utc
@@ -187,6 +188,12 @@ class Delivery:
                     for part in parts:
                         await self.bot.send_message(event.recipient, part)
                 sent = await self.bot.send_message(event.recipient, text, reply_markup=markup)
+            except TelegramRetryAfter as exc:
+                async with self.sessions.begin() as session:
+                    current = await session.get(Notification, event.id, with_for_update=True)
+                    if current.delivered_at is None and utc(current.next_attempt_at) == utc(event.next_attempt_at):
+                        current.next_attempt_at = now() + timedelta(seconds=max(1, exc.retry_after))
+                continue
             except Exception as exc:
                 logger.warning("notification_failed id=%s type=%s", event.id, type(exc).__name__)
                 continue

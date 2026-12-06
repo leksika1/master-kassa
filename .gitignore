@@ -11,3 +11,7 @@ dist/
 *.sqlite3
 precheck.md
 .build-tmp/
+.coverage
+.coverage.*
+coverage.xml
+coverage.json

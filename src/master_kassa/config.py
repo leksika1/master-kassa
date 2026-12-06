@@ -23,8 +23,10 @@ class Settings(BaseSettings):
     owner_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     master_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     telegram_bot_token: SecretStr | None = None
+    telegram_api_base: str | None = None
     telegram_proxy: SecretStr | None = None
     mcp_mode: Literal["real", "fake"] = "fake"
+    mcp_url: str | None = None
     yookassa_mcp_token: SecretStr | None = None
     mcp_timeout_seconds: float = Field(default=12, gt=0, le=120)
     mcp_read_attempts: int = Field(default=3, ge=1, le=5)
