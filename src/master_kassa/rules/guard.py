@@ -424,12 +424,28 @@ class RulesGuard:
         ).where(
             RefundOp.payment_op_id == payment.id, RefundOp.status.in_(NON_CANCELED),
         ))).all()
-        committed = sum((parse_amount(row["amount"]) for row in external.values()), Decimal("0.00")) + sum(
-            row.amount for row, _ in local if row.refund_id not in external
-        )
+        local_ids = {row.refund_id for row, _ in local}
+        unlinked = {}
+        for refund_id, row in external.items():
+            description = row.get("description")
+            if refund_id not in local_ids and isinstance(description, str):
+                unlinked.setdefault((description, parse_amount(row["amount"])), []).append(refund_id)
+
+        committed = sum((parse_amount(row["amount"]) for row in external.values()), Decimal("0.00"))
+        for operation, details in local:
+            if operation.refund_id in external:
+                continue
+            # Provider listings can expose the refund before its ID is committed locally.
+            description = details.get("refund_description_sent")
+            if (operation.refund_id is None and isinstance(description, str)
+                    and description.endswith(f" · MK:{operation.idempotency_key}")):
+                matches = unlinked.get((description, operation.amount), ())
+                if len(matches) == 1:
+                    local_ids.add(matches[0])
+                    continue
+            committed += operation.amount
         occupied = set()
         unresolved = False
-        local_ids = {row.refund_id for row, _ in local}
         for refund_id, row in external.items():
             if refund_id in local_ids:
                 continue
