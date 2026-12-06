@@ -21,13 +21,39 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "aiosqlite>=0.21,<1"]
-stt-local = ["faster-whisper>=1.2,<2"]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=1,<2",
+    "aiosqlite>=0.21,<1",
+    "pytest-cov>=7,<8",
+    "coverage>=7.10,<8",
+    "uvicorn>=0.34,<1",
+]
+stt-local = [
+    "faster-whisper>=1.2,<2",
+    "av<19",  # faster-whisper 1.2.1 passes metadata_errors, removed in PyAV 19.
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
+markers = [
+    "postgres: payment integration tests that require PostgreSQL",
+    "e2e: run the bot subprocess against local HTTP services and PostgreSQL",
+    "slow: optional real Whisper test that requires model weights",
+]
+
+[tool.coverage.run]
+source = ["src/master_kassa"]
+branch = true
+patch = ["subprocess"]
+sigterm = true
+
+[tool.coverage.report]
+precision = 2
+show_missing = true

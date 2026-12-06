@@ -3,18 +3,23 @@ import logging
 from datetime import timedelta
 from decimal import Decimal
 
+from aiogram.exceptions import TelegramRetryAfter
 from sqlalchemy import select
 
-from master_kassa.db.models import Notification, PaymentOp, WorkOrder, now, utc
+from master_kassa.db.models import Business, Client, Notification, PaymentOp, WorkOrder, now, utc
+from master_kassa.db.repositories import REFUND_NOTICES, notice_role
 from master_kassa.domain.states import OperationStatus, Purpose
+from master_kassa.services.claims import claim_resolution_text
 from master_kassa.services.extra_work import NOTICE
 
 from .claims import proposal_card
 from .keyboards import button, keyboard, limit_keyboard
+from .session import REJECTED_REQUEST_ERRORS
 from .texts import ACCEPT_CHECKOUT, START_CONSENT, money
 
 logger = logging.getLogger(__name__)
 PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы"}
+RETRY_DELAY = timedelta(minutes=2)
 
 
 def _claim_card_parts(text: str):
@@ -26,6 +31,20 @@ def _claim_card_parts(text: str):
             end = limit
         yield text[:end]
         text = text[end:].lstrip("\n")
+    yield text
+
+
+def _message_parts(event, text):
+    if event.kind == "claim_proposal":
+        yield from _claim_card_parts(text)
+        return
+    if event.kind == "paid_client":
+        for row in event.data["items"]:
+            line = f"{row['description']} × {row['quantity']} · {money(Decimal(row['price']) * row['quantity'])}"
+            if len(text) + len(line) >= 3700:
+                yield text
+                text = "Позиции чека"
+            text += "\n" + line
     yield text
 
 
@@ -103,15 +122,14 @@ def render(notification, fake: bool):
     elif kind == "claim_proposal":
         text, markup = proposal_card(data)
     elif kind == "claim_resolution":
-        text = f"Претензия №{data['claim_id']}. {data['message']}"
+        text = f"Претензия №{data['claim_id']}. {claim_resolution_text(order, data.get('decision'))}"
     elif kind == "refund_status":
         text = f"Возврат {price} выполнен." if data["status"] == "succeeded" else f"Возврат {price} отменён."
         if data.get("claim_id"):
             text = f"Претензия №{data['claim_id']}. {text}"
         if data.get("fiscal"):
             text += f" Фискальный документ №{data['fiscal']}."
-        if data.get("message") and data["status"] == "succeeded":
-            text += f"\n{data['message']}"
+        text = prefix + text
     elif kind == "refund_manual":
         text = (f"Проверьте возврат {price} вручную в ЮKassa. "
                 f"Код операции {data['operation_key']}.")
@@ -150,14 +168,20 @@ class Delivery:
     async def tick(self):
         for _ in range(50):
             async with self.sessions.begin() as session:
-                event = await session.scalar(select(Notification).join(
+                row = (await session.execute(select(Notification, WorkOrder, Business, Client.tg_id).join(
                     WorkOrder, WorkOrder.id == Notification.work_order_id
+                ).join(Business, Business.id == WorkOrder.business_id).join(Client, Client.id == WorkOrder.client_id
                 ).where(
                     Notification.delivered_at.is_(None), Notification.next_attempt_at <= now(),
+                    Notification.delivery_uncertain_at.is_(None),
                     WorkOrder.business_id == self.business_id,
-                ).order_by(Notification.id).limit(1).with_for_update(skip_locked=True, of=Notification))
-                if event is None:
+                ).order_by(Notification.id).limit(1).with_for_update(skip_locked=True, of=Notification))).first()
+                if row is None:
                     return
+                event, order, business, client_tg_id = row
+                if not self._authorized(event, order, business, client_tg_id):
+                    event.delivered_at = now()
+                    continue
                 if event.kind in {"checkout", "reminder"}:
                     operation = await session.get(PaymentOp, event.data["operation_id"])
                     if operation.status != OperationStatus.PENDING:
@@ -168,30 +192,34 @@ class Delivery:
                     if operation.status != OperationStatus.UNKNOWN:
                         event.delivered_at = now()
                         continue
-                event.next_attempt_at = now() + timedelta(minutes=2)
+                try:
+                    text, markup = self.renderer(event, self.fake)
+                    parts = list(_message_parts(event, text))
+                    part = parts[event.delivered_parts]
+                except Exception as exc:
+                    event.next_attempt_at = now() + RETRY_DELAY
+                    logger.warning("notification_render_failed id=%s type=%s", event.id, type(exc).__name__)
+                    continue
+                last = event.delivered_parts == len(parts) - 1
+                event.delivery_uncertain_at = now()
             try:
-                text, markup = self.renderer(event, self.fake)
-                if event.kind == "paid_client":
-                    rows = [
-                        f"{row['description']} × {row['quantity']} · "
-                        f"{money(Decimal(row['price']) * row['quantity'])}"
-                        for row in event.data["items"]
-                    ]
-                    for line in rows:
-                        if len(text) + len(line) >= 3700:
-                            await self.bot.send_message(event.recipient, text)
-                            text = "Позиции чека"
-                        text += "\n" + line
-                elif event.kind == "claim_proposal":
-                    *parts, text = _claim_card_parts(text)
-                    for part in parts:
-                        await self.bot.send_message(event.recipient, part)
-                sent = await self.bot.send_message(event.recipient, text, reply_markup=markup)
+                sent = await self.bot.send_message(event.recipient, part, reply_markup=markup if last else None)
+            except TelegramRetryAfter as exc:
+                await self._retry(event.id, timedelta(seconds=max(1, exc.retry_after)))
+                continue
+            except REJECTED_REQUEST_ERRORS as exc:
+                logger.warning("notification_rejected id=%s type=%s", event.id, type(exc).__name__)
+                await self._retry(event.id, RETRY_DELAY)
+                continue
             except Exception as exc:
-                logger.warning("notification_failed id=%s type=%s", event.id, type(exc).__name__)
+                logger.warning("notification_outcome_unknown id=%s type=%s", event.id, type(exc).__name__)
                 continue
             async with self.sessions.begin() as session:
                 event = await session.get(Notification, event.id, with_for_update=True)
+                event.delivered_parts += 1
+                event.delivery_uncertain_at = None
+                if not last:
+                    continue
                 event.delivered_at = now()
                 if event.data.get("offer"):
                     event.data = {**event.data, "message_id": sent.message_id}
@@ -201,3 +229,24 @@ class Delivery:
                         order.voice_link_logged_at = event.delivered_at
                         elapsed = (event.delivered_at - utc(order.voice_received_at)).total_seconds()
                         logger.info("voice_to_payment_link_seconds=%.2f order_id=%s", elapsed, order.id)
+
+    async def _retry(self, event_id, delay):
+        async with self.sessions.begin() as session:
+            event = await session.get(Notification, event_id, with_for_update=True)
+            event.delivery_uncertain_at = None
+            event.next_attempt_at = now() + delay
+
+    @staticmethod
+    def _authorized(event, order, business, client_tg_id):
+        role = event.recipient_role
+        if role is None:
+            # Existing queue rows predate recipient roles. Refund notices were sent to both roles.
+            suffix = event.key.split(":", 2)[-1]
+            role = notice_role(event.kind, suffix)
+            if event.kind in REFUND_NOTICES:
+                role = "client" if event.recipient == client_tg_id else "owner"
+        if role == "owner":
+            return event.recipient in business.owner_tg_ids
+        if role == "master":
+            return event.recipient == order.master_tg_id and event.recipient in business.master_tg_ids
+        return role == "client" and event.recipient == client_tg_id

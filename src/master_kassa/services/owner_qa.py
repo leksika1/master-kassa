@@ -7,11 +7,14 @@ from master_kassa.services.analytics import BUSINESS_TIME, Analytics
 from master_kassa.services.digest import UNPAID_DAYS, daily_digest
 from master_kassa.services.orders import FlowError
 from master_kassa.services.owner_mcp import OwnerMCP
+from master_kassa.services.request_limits import ExpensiveRequests
 
 
 class OwnerQA:
-    def __init__(self, analytics: Analytics, provider: OwnerMCP, agent: OwnerAgent | None):
+    def __init__(self, analytics: Analytics, provider: OwnerMCP, agent: OwnerAgent | None,
+                 *, expensive: ExpensiveRequests | None = None):
         self.analytics, self.provider, self.agent = analytics, provider, agent
+        self.expensive = expensive if expensive is not None else ExpensiveRequests()
 
     async def allowed(self, actor: int) -> bool:
         async with self.analytics.sessions() as session:

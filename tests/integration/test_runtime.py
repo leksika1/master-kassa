@@ -12,15 +12,18 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.dispatcher.event.bases import UNHANDLED
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
 from sqlalchemy import select
 
 from master_kassa.bot.__main__ import Runtime, build_runtime, start_runtime_tasks
+from master_kassa.bot.claims import ClaimAction
 from master_kassa.bot.keyboards import Action
 from master_kassa.bot.notifications import Delivery, render
 from master_kassa.config import Settings
-from master_kassa.db.models import Approval, Base, Business, PaymentOp, SavedPaymentMethod, now
+from master_kassa.db.models import Approval, Base, Business, Notification, PaymentOp, SavedPaymentMethod, now, utc
+from master_kassa.db.repositories import notify
 from master_kassa.db.session import connect
 from master_kassa.domain.money import amount_json
 from master_kassa.domain.states import ConsentType
@@ -46,7 +49,7 @@ class SharedChatStub:
         self.completions = []
         self.tool_rounds = []
 
-    async def complete(self, system, request, schema):
+    async def complete(self, system, request, schema, **options):
         self.completions.append(json.loads(request))
         if schema == ESTIMATE_SCHEMA:
             return json.dumps({"items": [{
@@ -148,11 +151,12 @@ class App:
         )
         return await self.dispatcher.feed_update(self.delivery.bot, Update(update_id=event, message=message))
 
-    async def press(self, sent, verb, *, arg=None):
+    async def press(self, sent, verb, *, arg=None, order=None):
         event = next(self.events)
         data = next(button.callback_data for row in sent.reply_markup.inline_keyboard for button in row
                     if Action.unpack(button.callback_data).verb == verb
-                    and (arg is None or Action.unpack(button.callback_data).arg == arg))
+                    and (arg is None or Action.unpack(button.callback_data).arg == arg)
+                    and (order is None or Action.unpack(button.callback_data).order == order))
         callback = CallbackQuery(
             id=str(event), from_user=User(id=sent.chat.id, is_bot=False, first_name="Участник"),
             chat_instance=str(sent.chat.id), message=sent, data=data,
@@ -163,14 +167,14 @@ class App:
         event = next(self.events)
         return HumanAction(actor, event, f"msg:{event}", text)
 
-    async def order(self):
-        order = await self.runtime.orders.create(MASTER, "Клиент", "client@example.test", "Автомобиль")
+    async def order(self, *, master=MASTER):
+        order = await self.runtime.orders.create(master, "Клиент", "client@example.test", "Автомобиль")
         await self.runtime.orders.bind(order.order_token, CLIENT)
         return order
 
-    async def paid_diagnostics(self, *, save_card=False):
-        order = await self.order()
-        await self.runtime.billing.diagnostics_ready(order.id, self.action(MASTER, "Диагностика готова"))
+    async def paid_diagnostics(self, *, save_card=False, master=MASTER):
+        order = await self.order(master=master)
+        await self.runtime.billing.diagnostics_ready(order.id, self.action(master, "Диагностика готова"))
         payment = await self.runtime.billing.accept_checkout(order.id, self.action(CLIENT, "Оплатить диагностику"))
         self.runtime.fake.pay(payment["id"], save_card=save_card)
         await self.runtime.poller.tick()
@@ -330,6 +334,161 @@ async def test_final_review_limit_reply_is_bound_to_order(app):
             consent = await session.get(Approval, version)
             assert (consent.work_order_id, consent.amount) == (order.id, amount)
             assert consent.details == {"unlimited": False, "prompt_id": prompt.message_id, "limit_version": 0}
+
+
+@pytest.mark.parametrize("force_reply", [False, True])
+async def test_limit_prompt_does_not_intercept_extra_work_or_complaints(app, force_reply):
+    extra_order, offer = await app.extra_offer()
+    limit_order = await app.paid_diagnostics()
+    await app.message(CLIENT, f"/start {limit_order.order_token}")
+    limits = app.telegram.messages[-1]
+    if force_reply:
+        await app.press(offer, "x_reply")
+        offer = app.telegram.messages[-1]
+    await app.press(limits, "lim", arg="0.custom")
+    prompt = app.telegram.messages[-1]
+
+    await app.message(CLIENT, "Да, давайте!", reply_to=offer)
+    assert "Согласие сохранено" in app.telegram.messages[-1].text
+    complaint = "После ремонта снова стучит"
+    await app.message(CLIENT, complaint)
+    choices = app.telegram.messages[-1]
+    assert "По какому заказу" in choices.text
+    await app.message(CLIENT, "2500", reply_to=prompt)
+    assert "Лимит 2 500 ₽ сохранён" in app.telegram.messages[-1].text
+    callback = CallbackQuery(
+        id="claim-choice", from_user=User(id=CLIENT, is_bot=False, first_name="Клиент"),
+        chat_instance=str(CLIENT), message=choices,
+        data=next(item.callback_data for row in choices.reply_markup.inline_keyboard for item in row
+                  if ClaimAction.unpack(item.callback_data).value == extra_order.id),
+    )
+    await app.dispatcher.feed_update(app.delivery.bot, Update(update_id=next(app.events), callback_query=callback))
+
+    version = await app.runtime.billing.limit_version(limit_order.id, CLIENT)
+    async with app.runtime.orders.sessions() as session:
+        limit = await session.get(Approval, version)
+        consent = await session.scalar(select(Approval).where(Approval.type == ConsentType.CLIENT_EXTRA))
+        claim = await session.scalar(select(Approval).where(Approval.type == CLAIM))
+    assert (limit.work_order_id, limit.amount) == (limit_order.id, Decimal(2500))
+    assert (consent.work_order_id, consent.raw_text) == (extra_order.id, "Да, давайте!")
+    assert (claim.work_order_id, claim.raw_text) == (extra_order.id, complaint)
+
+
+@pytest.mark.parametrize(("verb", "text"), [("draft", "антифриз"), ("edit", "COOLANT 1")])
+async def test_owner_can_ask_question_after_confirming_estimate(app, verb, text):
+    async with app.runtime.orders.sessions.begin() as session:
+        business = await session.get(Business, app.runtime.orders.business_id)
+        business.master_tg_ids = [MASTER, OWNER]
+    first = await app.paid_diagnostics(master=OWNER)
+    second = await app.paid_diagnostics(master=OWNER)
+
+    async def start_estimate(order):
+        await app.message(OWNER, "/orders")
+        await app.press(app.telegram.messages[-1], "open", order=order.id)
+        card = app.telegram.messages[-1]
+        if verb == "edit":
+            await app.press(card, "draft")
+            await app.message(OWNER, "антифриз")
+            card = app.telegram.messages[-1]
+        await app.press(card, verb)
+
+    await start_estimate(first)
+    await app.message(OWNER, text)
+    confirmed = app.telegram.messages[-1]
+    await app.press(confirmed, "confirm")
+    begin = app.telegram.messages[-1]
+    await app.message(OWNER, "Кто не оплатил?")
+    assert "0,00 ₽" in app.telegram.messages[-1].text
+    await start_estimate(second)
+    await app.press(confirmed, "confirm")
+    await app.message(OWNER, text)
+    assert f"Смета по заказу №{second.id}" in app.telegram.messages[-1].text
+    await app.press(app.telegram.messages[-1], "confirm")
+    await app.press(begin, "begin")
+    await app.message(OWNER, "Кто не оплатил?")
+    assert "0,00 ₽" in app.telegram.messages[-1].text
+    assert app.chat.tool_rounds == [[("unpaid", {"older_than_days": 3})], []] * 2
+
+
+@pytest.mark.parametrize("owner_ids", [None, ""])
+async def test_real_restart_without_owners_preserves_business(app, settings, core_catalog, monkeypatch, owner_ids):
+    if owner_ids is None:
+        monkeypatch.delenv("OWNER_TG_IDS", raising=False)
+    else:
+        monkeypatch.setenv("OWNER_TG_IDS", owner_ids)
+    with pytest.raises((ValueError, SystemExit), match=r"OWNER_TG_IDS|owner_tg_ids"):
+        restart = Settings(_env_file=None, business_key=settings.business_key, mcp_mode="real")
+        await build_runtime(
+            restart, app.runtime.orders.sessions, core_catalog, app.runtime.fake, None,
+            app.runtime.stt, app.delivery.bot,
+        )
+    assert (await app.runtime.orders.business()).owner_tg_ids == [OWNER]
+
+
+async def test_notification_accepted_before_lost_response_is_not_resent(app, monkeypatch):
+    order = await app.order()
+    sessions = app.runtime.orders.sessions
+    async with sessions.begin() as session:
+        await notify(session, order, CLIENT, "diagnostics_offer", "lost-response", amount="1000", version=0)
+    at = now()
+    monkeypatch.setattr("master_kassa.bot.notifications.now", lambda: at)
+    send = app.telegram.make_request
+
+    async def lose_response(*args, **kwargs):
+        await send(*args, **kwargs)
+        raise TimeoutError
+
+    monkeypatch.setattr(app.telegram, "make_request", lose_response)
+    await app.delivery.tick()
+    at += timedelta(minutes=5)
+    await app.delivery.tick()
+    restarted = Delivery(sessions, app.runtime.orders.business_id, app.delivery.bot, fake=True)
+    await restarted.tick()
+    assert len(app.telegram.messages) == 1
+    async with sessions() as session:
+        notice = await session.scalar(select(Notification))
+    assert notice.delivered_at is None and notice.delivery_uncertain_at is not None
+
+
+@pytest.mark.parametrize("retry_after", [17, None])
+async def test_multipart_notification_retries_only_rejected_part(app, monkeypatch, retry_after):
+    order = await app.order()
+    sessions = app.runtime.orders.sessions
+    async with sessions.begin() as session:
+        await notify(session, order, OWNER, "claim_proposal", "multipart")
+    at = now()
+    monkeypatch.setattr("master_kassa.bot.notifications.now", lambda: at)
+    send = app.telegram.make_request
+    attempts = []
+
+    async def reject_second_part(bot, method, **kwargs):
+        attempts.append(method.text)
+        if len(attempts) == 2:
+            if retry_after:
+                raise TelegramRetryAfter(method, "rate limited", retry_after)
+            raise TelegramBadRequest(method, "rejected")
+        return await send(bot, method, **kwargs)
+
+    monkeypatch.setattr(app.telegram, "make_request", reject_second_part)
+    renderer = lambda event, fake: ("А" * 2000 + "Б" * 2000 + "В" * 10, None)
+    delivery = Delivery(sessions, app.runtime.orders.business_id, app.delivery.bot, fake=True, renderer=renderer)
+    await delivery.tick()
+    async with sessions() as session:
+        notice = await session.scalar(select(Notification))
+    assert notice.delivered_at is None
+    delay = timedelta(seconds=retry_after or 120)
+    assert utc(notice.next_attempt_at) == at + delay
+    at += delay - timedelta(seconds=1)
+    await delivery.tick()
+    assert len(attempts) == 2
+    at += timedelta(seconds=1)
+    restarted = Delivery(sessions, app.runtime.orders.business_id, app.delivery.bot, fake=True, renderer=renderer)
+    await restarted.tick()
+    assert attempts == ["А" * 2000, "Б" * 2000, "Б" * 2000, "В" * 10]
+    assert len(app.telegram.messages) == 3
+    async with sessions() as session:
+        notice = await session.scalar(select(Notification))
+    assert notice.delivered_at is not None
 
 
 async def test_final_review_external_refund_can_be_reconciled_only_by_owner(app):

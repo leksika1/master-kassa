@@ -12,6 +12,8 @@ from master_kassa.mcp.types import MCPError
 from master_kassa.services.analytics import Analytics, Period, Report
 from master_kassa.services.owner_mcp import OwnerMCP
 
+from .owner_scope import OwnerScope
+
 PaymentStatus = Literal["pending", "waiting_for_capture", "succeeded", "canceled"]
 ReceiptStatus = Literal["pending", "succeeded", "canceled"]
 Outcome = Literal["approved", "declined"]
@@ -95,9 +97,14 @@ class ToolDenied(ToolFailure):
     pass
 
 
+class ScopeMismatch(ToolFailure):
+    pass
+
+
 class OwnerTools:
     def __init__(self, analytics: Analytics, provider: OwnerMCP, at: datetime):
         self.sessions, self.at = analytics.sessions, at
+        self._categories = frozenset(analytics.categories.values()) | {"Без категории"}
         self._tools = {
             "work_orders": Tool("Orders opened in a period, optionally by current status.", Orders, analytics.work_orders),
             "extra_work": Tool("Approved or declined extra-work line items by decision date. "
@@ -132,11 +139,24 @@ class OwnerTools:
             "name": name, "description": tool.description, "parameters": tool.parameters.model_json_schema(),
         }} for name, tool in self._tools.items()]
 
+    @staticmethod
+    def model_data(name: str, data: dict) -> dict:
+        if name == "unpaid":
+            return {key: value for key, value in data.items() if key != "orders"}
+        if name == "refunds_by_reason":
+            return {key: value for key, value in data.items() if key != "reasons"}
+        if name == "revenue":
+            return {"by_time": {
+                key: {field: value for field, value in bucket.items() if field != "groups"}
+                for key, bucket in data["by_time"].items()
+            }}
+        return data
+
     async def _audit(self, name: str, allowed: bool, reason: str) -> None:
         async with self.sessions.begin() as session:
             session.add(AuditLog(tool=name, allowed=allowed, reason=reason))
 
-    async def execute(self, name: str, arguments: str) -> Report:
+    async def execute(self, name: str, arguments: str, *, scope: OwnerScope | None = None) -> Report:
         tool = self._tools.get(name)
         if tool is None:
             await self._audit("owner_qa_tool", False, "read_tool_not_allowed")
@@ -145,10 +165,15 @@ class OwnerTools:
             if len(arguments) > 4000:
                 raise ValueError("Arguments too long")
             params = tool.parameters.model_validate_json(arguments)
+            if isinstance(params, Revenue) and params.category is not None and params.category not in self._categories:
+                raise ValueError("Unknown catalog category")
         except (ValidationError, ValueError):
             await self._audit(name, False, "invalid_analytics_filters")
             raise ToolFailure("Неверные параметры. Проверьте схему инструмента.") from None
         values = params.model_dump()
+        if scope is not None and not scope.allows(name, values):
+            await self._audit(name, False, "report_scope_mismatch")
+            raise ScopeMismatch("Параметры отчёта расходятся с вопросом.")
         if isinstance(params, Dates):
             values["period"] = Period(values.pop("start"), values.pop("end"))
         if isinstance(params, Unpaid):

@@ -6,10 +6,14 @@ x-logging: &rotating-logs
 
 x-app: &app
   build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777"]
   env_file:
     - path: .env
       required: false
-  environment:
+  environment: &app-env
     DATABASE_HOST: postgres
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Dokploy}
   logging: *rotating-logs
@@ -38,10 +42,18 @@ services:
         condition: service_healthy
   bot:
     <<: *app
+    environment:
+      <<: *app-env
+      PRODUCTION: "true"
+      MCP_MODE: ${MCP_MODE:?Set MCP_MODE=real in Dokploy}
+    stop_grace_period: 2m
     restart: unless-stopped
+    volumes:
+      - whisper_models:/var/cache/master-kassa/huggingface
     depends_on:
       migrations:
         condition: service_completed_successfully
 
 volumes:
   postgres_data:
+  whisper_models:

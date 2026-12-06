@@ -1,8 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import qrcode
 from aiogram import Bot, F, Router
@@ -18,6 +16,7 @@ from master_kassa.services.orders import FlowError, decode_contact
 from .common import action_of, send_long
 from .keyboards import Action, button, keyboard
 from .texts import MANUAL_ESTIMATE, money, moneyless
+from .voice import transcribe_voice
 
 LABELS = {
     OrderStatus.ACCEPTED: "принят",
@@ -130,6 +129,9 @@ async def master_action(callback: CallbackQuery, callback_data: Action, state: F
             await send_long(message, MANUAL_ESTIMATE.format(example=items[0].code) + "\n\n" + catalog)
     elif verb == "confirm":
         await runtime.orders.confirm(order_id, int(callback_data.arg), action_of(callback, "Подтвердить смету"))
+        if await state.get_state() in (EstimateInput.transcript.state, EstimateInput.manual.state):
+            if (await state.get_data()).get("order_id") == order_id:
+                await state.clear()
         await message.answer("Смета подтверждена.", reply_markup=keyboard([button("Начать работы", "begin", order_id)]))
     elif verb == "begin":
         await runtime.orders.begin_work(order_id, actor)
@@ -159,20 +161,20 @@ async def show_draft(message: Message, order_id: int, revision: int, lines, unma
 
 async def text_estimate(message: Message, state: FSMContext, runtime):
     order_id = (await state.get_data())["order_id"]
-    result = await runtime.orders.propose_transcript(order_id, message.from_user.id, message.text)
+    with runtime.orders.expensive.admit(message.from_user.id):
+        result = await runtime.orders.propose_transcript(order_id, message.from_user.id, message.text)
     await show_draft(message, order_id, *result)
 
 
 async def voice_estimate(message: Message, bot: Bot, state: FSMContext, runtime):
     started = datetime.now(UTC)
     order_id = (await state.get_data())["order_id"]
-    if message.voice.duration > 240 or (message.voice.file_size or 0) > 19_000_000:
-        raise FlowError("Пришлите запись до 4 минут или список работ текстом.")
-    with TemporaryDirectory(prefix="master-kassa-voice-") as folder:
-        file = Path(folder) / "work.ogg"
-        await bot.download(message.voice, destination=file)
-        transcript = await runtime.stt.transcribe(file)
-    result = await runtime.orders.propose_transcript(order_id, message.from_user.id, transcript, started)
+    actor = message.from_user.id
+    async with runtime.orders.sessions.begin() as session:
+        await runtime.orders.master_order(session, order_id, actor)
+    with runtime.orders.expensive.admit(actor):
+        transcript = await transcribe_voice(bot, message.voice, runtime.stt)
+        result = await runtime.orders.propose_transcript(order_id, actor, transcript, started)
     await show_draft(message, order_id, *result)
 
 

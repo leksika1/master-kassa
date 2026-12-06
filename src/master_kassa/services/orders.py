@@ -9,11 +9,12 @@ from sqlalchemy import select, update
 from master_kassa.codifier import Catalog
 from master_kassa.db.models import Approval, Asset, Business, Client, EstimateLine, PaymentOp, WorkOrder, now
 from master_kassa.db.repositories import locked_order, notify, order_lines, snapshot
-from master_kassa.domain.estimate import Line, estimate, total_amount
+from master_kassa.domain.estimate import check_draft_quantities, estimate, total_amount
 from master_kassa.domain.receipt import ReceiptCustomer
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.llm.parser import EstimateParser
 from master_kassa.rules.consent import HumanAction, from_action
+from master_kassa.services.request_limits import ExpensiveRequests
 
 
 class FlowError(ValueError):
@@ -59,6 +60,7 @@ async def bootstrap(sessions, settings, catalog):
 class Orders:
     def __init__(self, sessions, business_id: int, catalog: Catalog, parser: EstimateParser):
         self.sessions, self.business_id, self.catalog, self.parser = sessions, business_id, catalog, parser
+        self.expensive = ExpensiveRequests()
 
     async def business(self) -> Business:
         async with self.sessions() as session:
@@ -149,7 +151,10 @@ class Orders:
     async def propose(self, order_id, actor, items, *, unmatched=(), voice_at=None, expected_revision=None):
         if any(code == self.catalog.diagnostics.code for code, _ in items):
             raise FlowError("Диагностика оплачивается отдельно и в смету ремонта не входит.")
-        lines = estimate(self.catalog, items) if items else []
+        try:
+            lines = estimate(self.catalog, items) if items else []
+        except ValueError as exc:
+            raise FlowError(str(exc)) from None
         if not lines and not unmatched:
             raise FlowError("Добавьте хотя бы одну позицию в смету.")
         async with self.sessions.begin() as session:
@@ -181,8 +186,13 @@ class Orders:
                                      EstimateLine.kind == "base", EstimateLine.status == LineStatus.PROPOSED)
             if not rows:
                 raise FlowError("Добавьте позиции в смету.")
+            lines = [snapshot(row) for row in rows]
+            try:
+                check_draft_quantities(self.catalog, lines)
+            except ValueError as exc:
+                raise FlowError(str(exc)) from None
             confirmation = from_action(order, action, ConsentType.MASTER_ESTIMATE, Purpose.FINAL,
-                                       total_amount([snapshot(row) for row in rows]))
+                                       total_amount(lines))
             session.add(confirmation)
             await session.flush()
             for row in rows:
@@ -222,6 +232,9 @@ class Orders:
 
     async def master_orders(self, actor: int) -> list[WorkOrder]:
         async with self.sessions() as session:
+            business = await session.get(Business, self.business_id)
+            if business is None or actor not in business.master_tg_ids:
+                return []
             return list(await session.scalars(select(WorkOrder).where(
                 WorkOrder.business_id == self.business_id, WorkOrder.master_tg_id == actor,
                 WorkOrder.status != OrderStatus.CLOSED,

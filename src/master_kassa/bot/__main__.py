@@ -4,12 +4,13 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import ErrorEvent, Message
 from pydantic import ValidationError
 
 from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
-from master_kassa.db.session import connect
+from master_kassa.db.session import connect, runtime_lock, watch_runtime_lock
 from master_kassa.llm.client import ChatCompletions
 from master_kassa.llm.investigation import Investigation
 from master_kassa.llm.owner_agent import OwnerChatAdapter
@@ -24,12 +25,14 @@ from master_kassa.services.claims import Claims
 from master_kassa.services.extra_work_payments import ExtraWorkGuard, ExtraWorkPoller
 from master_kassa.services.orders import FlowError, Orders, bootstrap
 from master_kassa.services.refunds import Refunds
+from master_kassa.services.request_limits import RequestLimitError
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
 from master_kassa.workers.poller import Poller
 
 from . import claims, client, extra_work, master, owner, owner_qa
 from .notifications import Delivery
-from .session import ProxiedTelegramSession
+from .polling import poll_telegram, shutdown_signals
+from .session import ProxiedTelegramSession, TelegramSession
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ async def errors(event: ErrorEvent):
     exc, update = event.exception, event.update
     callback = update.callback_query
     message = update.message or (callback.message if callback else None)
-    if isinstance(exc, (FlowError, GuardViolation, TranscriptionError, EstimateParseError)):
+    if isinstance(exc, (FlowError, GuardViolation, TranscriptionError, EstimateParseError, RequestLimitError)):
         text = str(exc)
     else:
         logger.error("bot_update_failed type=%s", type(exc).__name__)
@@ -74,7 +77,8 @@ def build_dispatcher(runtime: Runtime, chat) -> Dispatcher:
     claims.register_claims(dp)
     orders = runtime.orders
     analytics = Analytics(orders.sessions, orders.business_id, orders.catalog)
-    owner_qa.register_owner_qa(dp, analytics, runtime.billing.guard, OwnerChatAdapter(chat) if chat is not None else None)
+    owner_qa.register_owner_qa(dp, analytics, runtime.billing.guard,
+                              OwnerChatAdapter(chat) if chat is not None else None, expensive=orders.expensive)
     return dp
 
 
@@ -108,13 +112,17 @@ def load_settings() -> Settings:
         return Settings()
     except ValidationError as exc:
         for error in exc.errors(include_input=False, include_context=False, include_url=False):
-            if error["loc"] in {("telegram_proxy",), ("llm_proxy",)}:
+            if error["loc"] in {("telegram_proxy",), ("llm_proxy",), ("owner_tg_ids",), ("mcp_mode",), ("production",)}:
                 raise SystemExit(f"{error['loc'][0].upper()}: {error['msg']}") from None
+            if not error["loc"]:
+                raise SystemExit(error["msg"]) from None
         raise
 
 
 def build_bot(settings: Settings) -> Bot:
-    session = ProxiedTelegramSession(settings.telegram_proxy) if settings.telegram_proxy else None
+    session = ProxiedTelegramSession(settings.telegram_proxy) if settings.telegram_proxy else TelegramSession()
+    if settings.telegram_api_base:
+        session.api = TelegramAPIServer.from_base(settings.telegram_api_base)
     return Bot(settings.telegram_bot_token.get_secret_value(), session=session)
 
 
@@ -135,10 +143,16 @@ async def main():
 
     catalog = load_catalog(settings.codifier_path)
     engine, sessions = connect(settings.database_connection_url)
+    stopping = asyncio.Event()
     async with AsyncExitStack() as exit_stack:
+        exit_stack.enter_context(shutdown_signals(stopping))
         exit_stack.push_async_callback(engine.dispose)
+        if settings.production and engine.dialect.name != "postgresql":
+            raise SystemExit("Для production требуется PostgreSQL.")
+        lock_connection = await exit_stack.enter_async_context(runtime_lock(engine))
         transport = (FakeYooKassaMCP() if settings.mcp_mode == "fake" else YooKassaMCP(
             settings.yookassa_mcp_token, settings.mcp_timeout_seconds, settings.mcp_read_attempts,
+            endpoint=settings.mcp_url,
         ))
         chat = None
         if settings.llm_api_key is not None:
@@ -157,19 +171,33 @@ async def main():
             )
             exit_stack.push_async_callback(stt.close)
         else:
-            stt = LocalWhisper(settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type)
+            stt = LocalWhisper(
+                settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type,
+                cpu_threads=settings.stt_cpu_threads, timeout_seconds=settings.stt_timeout_seconds,
+            )
         bot = await exit_stack.enter_async_context(build_bot(settings))
-        # Prove the bot is reachable before starting background work.
-        profile = await bot.me()
-        return_url = (settings.payment_return_url if settings.payment_return_url != "https://t.me/"
-                      else f"https://t.me/{profile.username}")
         runtime, dp, delivery = await build_runtime(
-            settings, sessions, catalog, transport, chat, stt, bot, return_url=return_url,
+            settings, sessions, catalog, transport, chat, stt, bot,
         )
+        if stopping.is_set():
+            return
+        await dp.emit_startup(bot=bot)
+        exit_stack.push_async_callback(dp.emit_shutdown, bot=bot)
         tasks = start_runtime_tasks(settings, runtime, dp, delivery)
+        warmup = asyncio.create_task(stt.warm_up()) if isinstance(stt, LocalWhisper) else None
+        polling = asyncio.create_task(poll_telegram(bot, dp, runtime.billing.guard, stopping))
+        tasks.append(polling)
         try:
-            await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
+            if lock_connection is not None:
+                tasks.append(asyncio.create_task(watch_runtime_lock(lock_connection)))
+            finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in finished:
+                task.result()
+            if polling not in finished:
+                raise RuntimeError("A background task stopped unexpectedly")
         finally:
+            if warmup is not None:
+                tasks.append(warmup)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

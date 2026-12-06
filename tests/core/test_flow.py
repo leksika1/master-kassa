@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -8,10 +9,66 @@ from sqlalchemy import select
 from master_kassa.bot.notifications import Delivery
 from master_kassa.db.models import Approval, ClientLimit, Notification, PaymentOp, WorkOrder, now
 from master_kassa.domain.states import Purpose
+from master_kassa.llm.parser import EstimateParser
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.services.orders import FlowError
 
 MASTER, CLIENT = 101, 202
+
+
+@pytest.mark.parametrize(("quantity", "confidence", "transcript"), [
+    (45, 0.2, "масло 4,5 л"),
+    (6, 0.99, "масло 4,5 л"),
+    (4.5, 0.99, "масло 4,5 кг"),
+    (4.5, 0.2, "масло 4,5 л"),
+])
+async def test_estimate_requires_manual_quantity_after_unreliable_transcript(
+    core_db, core_action, quantity, confidence, transcript,
+):
+    class Chat:
+        async def complete(self, system, request, schema, **options):
+            return json.dumps({"items": [{
+                "code": "OIL_5W30", "quantity": quantity, "source_phrase": transcript, "confidence": confidence,
+            }], "unmatched": []})
+
+    core = core_db
+    order = await core.orders.create(MASTER, "Клиент", "+79991234567", "Kia Rio")
+    await core.orders.bind(order.order_token, CLIENT)
+    await core.billing.accept_checkout(order.id, core_action(CLIENT, 1))
+    payment = await core.billing.diagnostics_ready(order.id, core_action(MASTER, 2))
+    core.fake.pay(payment["id"], save_card=False)
+    await core.poller.tick()
+    core.orders.parser = EstimateParser(Chat())
+
+    revision, lines, unmatched = await core.orders.propose_transcript(order.id, MASTER, transcript)
+    assert not lines and unmatched == [transcript]
+    with pytest.raises(FlowError, match="нераспознанные"):
+        await core.orders.confirm(order.id, revision, core_action(MASTER, 3))
+    with pytest.raises(ValueError, match="количество"):
+        await core.orders.propose(order.id, MASTER, [("OIL_5W30", Decimal("45"))])
+    corrected, _, _ = await core.orders.propose(order.id, MASTER, [("OIL_5W30", Decimal("4.5"))])
+    await core.orders.confirm(order.id, corrected, core_action(MASTER, 4))
+    await core.orders.begin_work(order.id, MASTER)
+    invoice = await core.billing.finish_work(order.id, core_action(MASTER, 5))
+    assert core.fake.invoices[invoice["id"]]["cart"][0]["price"]["value"] == "5175.00"
+
+
+async def test_old_unconfirmed_draft_is_checked_against_current_quantity_limits(core_db, core_action):
+    core = core_db
+    order = await core.orders.create(MASTER, "Клиент", "+79991234567", "Kia Rio")
+    await core.orders.bind(order.order_token, CLIENT)
+    await core.billing.accept_checkout(order.id, core_action(CLIENT, 1))
+    diagnostic = await core.billing.diagnostics_ready(order.id, core_action(MASTER, 2))
+    core.fake.pay(diagnostic["id"], save_card=False)
+    await core.poller.tick()
+
+    oil = core.catalog.by_code["OIL_5W30"]
+    limit = oil.max_quantity
+    oil.max_quantity = Decimal(100)
+    revision, _, _ = await core.orders.propose(order.id, MASTER, [("OIL_5W30", Decimal(45))])
+    oil.max_quantity = limit
+    with pytest.raises(FlowError, match="количество"):
+        await core.orders.confirm(order.id, revision, core_action(MASTER, 3))
 
 
 @pytest.mark.parametrize("outcome", ["invoice", "card", "canceled_card"])

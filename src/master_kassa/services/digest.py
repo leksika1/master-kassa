@@ -5,9 +5,10 @@ from datetime import date, datetime, time, timedelta
 from math import ceil
 from time import monotonic
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 
-from master_kassa.db.models import AuditLog, Business, now
+from master_kassa.db.models import AuditLog, Business, BusinessParticipant, DigestDelivery, now
+from master_kassa.db.repositories import participant_id
 from master_kassa.services.analytics import BUSINESS_TIME, Analytics, Period, money
 
 logger = logging.getLogger(__name__)
@@ -50,45 +51,47 @@ class DigestSchedule:
         self.analytics, self.send, self.send_at = analytics, send, send_at
         self.sessions, self.business_id = analytics.sessions, analytics.business_id
 
-    def _key(self, owner: int, day: date) -> str:
-        return f"{self.business_id}:{owner}:{day.isoformat()}"
-
     @staticmethod
-    async def _due(session, key: str, at: datetime) -> bool:
-        event = await session.scalar(select(AuditLog).where(
-            AuditLog.tool.in_((DIGEST_TOOL, ATTEMPT, REJECTED, UNKNOWN)),
-            or_(AuditLog.reason == key, AuditLog.reason.startswith(f"{key}:")),
-        ).order_by(AuditLog.id.desc()).limit(1))
-        if event is None:
-            return True
-        return event.tool == REJECTED and int(event.reason.rsplit(":", 1)[1]) <= at.timestamp()
+    def _due(delivery: DigestDelivery | None, at: datetime) -> bool:
+        return delivery is None or (delivery.state == REJECTED and delivery.retry_at <= at.timestamp())
 
-    async def _reserve(self, owner: int, key: str, at: datetime) -> bool:
+    async def _reserve(self, owner: int, day: date, at: datetime) -> int | None:
         async with self.sessions.begin() as session:
             business = await session.get(Business, self.business_id, with_for_update=True)
-            if owner not in business.owner_tg_ids or not await self._due(session, key, at):
-                return False
-            session.add(AuditLog(tool=ATTEMPT, allowed=True, reason=key))
-        return True
+            if owner not in business.owner_tg_ids:
+                return None
+            member = await participant_id(session, self.business_id, owner)
+            delivery = await session.get(DigestDelivery, (member, day))
+            if not self._due(delivery, at):
+                return None
+            if delivery is None:
+                session.add(DigestDelivery(participant_id=member, day=day, state=ATTEMPT))
+            else:
+                delivery.state, delivery.retry_at = ATTEMPT, None
+            session.add(AuditLog(tool=ATTEMPT, allowed=True, reason=f"participant:{member}"))
+            return member
 
-    async def _record(self, kind: str, key: str, *, allowed: bool) -> None:
+    async def _record(self, member: int, day: date, kind: str, *, retry_at: int | None = None) -> None:
         async with self.sessions.begin() as session:
-            session.add(AuditLog(tool=kind, allowed=allowed, reason=key))
+            delivery = await session.get(DigestDelivery, (member, day), with_for_update=True)
+            delivery.state, delivery.retry_at = kind, retry_at
+            session.add(AuditLog(tool=kind, allowed=kind == DIGEST_TOOL, reason=f"participant:{member}"))
 
-    async def _send(self, owner: int, key: str, text: str, at: datetime) -> None:
-        if not await self._reserve(owner, key, at):
+    async def _send(self, owner: int, day: date, text: str, at: datetime) -> None:
+        member = await self._reserve(owner, day, at)
+        if member is None:
             return
         started = monotonic()
         try:
             await self.send(owner, text)
         except DigestRejected as exc:
             retry_at = ceil(at.timestamp() + (monotonic() - started) + exc.retry_after)
-            await self._record(REJECTED, f"{key}:{retry_at}", allowed=False)
+            await self._record(member, day, REJECTED, retry_at=retry_at)
         except Exception as exc:
             logger.warning("owner_digest_outcome_unknown type=%s", type(exc).__name__)
-            await self._record(UNKNOWN, key, allowed=False)
+            await self._record(member, day, UNKNOWN)
         else:
-            await self._record(DIGEST_TOOL, key, allowed=True)
+            await self._record(member, day, DIGEST_TOOL)
 
     async def tick(self, at: datetime) -> None:
         local = at.astimezone(BUSINESS_TIME)
@@ -97,14 +100,17 @@ class DigestSchedule:
         day = local.date()
         async with self.sessions() as session:
             business = await session.get(Business, self.business_id)
-            due = [owner for owner in sorted(set(business.owner_tg_ids))
-                   if await self._due(session, self._key(owner, day), at)]
+            rows = (await session.execute(select(BusinessParticipant.tg_id, DigestDelivery).join(
+                DigestDelivery, DigestDelivery.participant_id == BusinessParticipant.id,
+            ).where(BusinessParticipant.business_id == self.business_id, DigestDelivery.day == day))).tuples()
+            deliveries = {actor: delivery for actor, delivery in rows}
+            due = [owner for owner in sorted(set(business.owner_tg_ids)) if self._due(deliveries.get(owner), at)]
         if not due:
             return
         text = await daily_digest(self.analytics, at)
         for owner in due:
             try:
-                await self._send(owner, self._key(owner, day), text, at)
+                await self._send(owner, day, text, at)
             except Exception as exc:
                 logger.warning("owner_digest_delivery_failed type=%s", type(exc).__name__)
 

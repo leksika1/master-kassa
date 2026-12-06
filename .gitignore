@@ -12,3 +12,7 @@ dist/
 precheck.md
 .build-tmp/
 go/.cache/
+.coverage
+.coverage.*
+coverage.xml
+coverage.json

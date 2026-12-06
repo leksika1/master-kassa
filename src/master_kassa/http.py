@@ -1,6 +1,17 @@
+import logging
+
 import httpx
 from openai import DefaultAsyncHttpxClient
 from pydantic import SecretStr
+
+
+class OpenAIRequestLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # The SDK includes the entire request body in this record at DEBUG level.
+        return not str(record.msg).startswith("Request options:")
+
+
+logging.getLogger("openai._base_client").addFilter(OpenAIRequestLogFilter())
 
 
 class ProxiedOpenAIHttpClient(DefaultAsyncHttpxClient):
