@@ -2,7 +2,7 @@ import re
 from decimal import Decimal
 
 from aiogram import F, Router
-from aiogram.filters import CommandObject, CommandStart, StateFilter
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, ForceReply, Message
 
@@ -12,6 +12,8 @@ from master_kassa.services.orders import FlowError
 
 from .common import action_of, message_action
 from .keyboards import Action, button, keyboard, limit_keyboard
+from .notifications import render_notice
+from .owner import OWNER_ACTIONS
 from .texts import ACCEPT_CHECKOUT, LIMIT_INSTRUCTIONS, START_CONSENT, money
 
 LIMIT_AMOUNT = re.compile(r"\d{1,12}([.,]\d{1,2})?")
@@ -22,24 +24,39 @@ async def start(message: Message, command: CommandObject, state: FSMContext, run
     await state.set_state(None)
     await state.set_data({"limit_prompts": prompts} if prompts else {})
     if not command.args:
-        business = await runtime.orders.business()
-        actor = message.from_user.id
-        if actor in business.master_tg_ids:
-            await message.answer("/new — принять заказ\n/orders — активные заказы")
-        elif actor in business.owner_tg_ids:
-            await message.answer("/owner — кабинет владельца")
-        else:
-            await message.answer("Откройте ссылку или отсканируйте QR, который выдал мастер.")
-        return
+        return await help_message(message, runtime)
     order, amount = await runtime.orders.bind(command.args, message.from_user.id)
-    if order.status == OrderStatus.ACCEPTED:
+    async with runtime.orders.sessions.begin() as session:
+        order, client = await runtime.orders.client_order(session, order.id, message.from_user.id)
+        kind, data = await runtime.billing.checkout_view(session, order, client)
+    if kind == "diagnostics_offer" and data["welcome"]:
         await message.answer(runtime.orders.catalog.messages.welcome + "\n\n" +
                              START_CONSENT.format(amount=money(amount)),
                              reply_markup=keyboard([button(ACCEPT_CHECKOUT, "join", order.id)]))
+    elif kind == "diagnostics_waiting":
+        await show_limit(message, runtime, order.id, message.from_user.id, "Ссылку пришлём, когда диагностика будет готова.")
+    elif kind is not None:
+        text, markup = render_notice(order.id, kind, data, runtime.fake is not None)
+        await message.answer(text, reply_markup=markup)
     else:
         await message.answer(f"Заказ №{order.id} привязан к вашему Telegram.")
         if order.status in {OrderStatus.DIAGNOSTICS_PAID, OrderStatus.ESTIMATE_CONFIRMED, OrderStatus.IN_PROGRESS}:
             await show_limit(message, runtime, order.id, message.from_user.id)
+
+
+async def help_message(message: Message, runtime):
+    business = await runtime.orders.business()
+    actor = message.from_user.id
+    actions = []
+    if actor in business.master_tg_ids:
+        actions.append("/new — принять заказ\n/orders — активные заказы\n/extra — предложить допработы")
+    if actor in business.owner_tg_ids:
+        actions.append("/owner — кабинет владельца\n" + OWNER_ACTIONS)
+    if await runtime.orders.has_client_order(actor):
+        actions.append("/claim — сообщить о проблеме с заказом\nСсылка или QR от мастера открывают заказ.")
+    if not actions:
+        actions.append("Откройте ссылку или отсканируйте QR, который выдал мастер.")
+    await message.answer("\n\n".join(actions))
 
 
 async def show_limit(message, runtime, order_id, actor, text=LIMIT_INSTRUCTIONS):
@@ -168,6 +185,7 @@ async def custom_limit(message: Message, state: FSMContext, runtime, limit_bindi
 def build_router():
     router = Router(name="client")
     router.message.register(start, CommandStart())
+    router.message.register(help_message, Command("help"))
     router.callback_query.register(client_action, Action.filter(F.verb.in_(CLIENT_VERBS)))
     router.message.register(custom_limit, F.reply_to_message, F.text, ~F.text.startswith("/"), limit_reply_target)
     router.message.register(remind_limit_reply, StateFilter(None), ~F.reply_to_message, F.text, unaddressed_limit_amount)

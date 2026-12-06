@@ -108,6 +108,14 @@ async def change_extra(callback: CallbackQuery, callback_data: Action, extra):
     await callback.message.answer(prompt)
 
 
+async def reoffer_payment(callback: CallbackQuery, callback_data: Action, extra):
+    draft_id, version = map(int, callback_data.arg.split("."))
+    await extra.reoffer_payment(callback_data.order, draft_id, version,
+                                action_of(callback, "Запросить оплату выполненных допработ снова"))
+    await callback.answer()
+    await callback.message.answer("Запрос отправлен клиенту.")
+
+
 async def client_reply(callback: CallbackQuery, callback_data: Action, state: FSMContext, extra):
     order = callback_data.order
     draft_id, version = map(int, callback_data.arg.split("."))
@@ -222,6 +230,7 @@ def build_router():
     router.message.register(master_answer, ExtraInput.answer, plain_text)
     router.callback_query.register(new_extra, Action.filter(F.verb == "x_new"))
     router.callback_query.register(change_extra, Action.filter(F.verb.in_({"x_confirm", "x_done", "x_retry"})))
+    router.callback_query.register(reoffer_payment, Action.filter(F.verb == "x_reoffer"))
     router.callback_query.register(client_reply, Action.filter(F.verb.in_({"x_yes", "x_no", "x_reply"})))
     router.callback_query.register(confirm_subset, Action.filter(F.verb == "x_subset"))
     router.callback_query.register(ask_master, Action.filter(F.verb == "x_answer"))

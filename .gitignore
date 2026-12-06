@@ -16,3 +16,4 @@ go/.cache/
 .coverage.*
 coverage.xml
 coverage.json
+.tmp-*/

@@ -1,7 +1,7 @@
 from decimal import Decimal
 from hashlib import sha256
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from master_kassa.db.models import Approval, Client, ClientLimit, EstimateLine, PaymentOp, SavedPaymentMethod, now
 from master_kassa.db.repositories import approval_for_event, contact_of, locked_order, notify, order_lines, snapshot
@@ -17,12 +17,24 @@ from .orders import FlowError, Orders
 
 
 async def schedule_link(session, order, client, operation) -> None:
+    details = await checkout_details(session, order, operation)
+    if details is not None:
+        await notify(session, order, client.tg_id, "checkout", str(operation.id), **details)
+
+
+async def checkout_details(session, order, operation):
     url = RulesGuard.checkout_url(operation.result or {})
-    if url and operation.status == OperationStatus.PENDING:
-        limit = await session.get(ClientLimit, order.id) if operation.purpose == Purpose.DIAGNOSTICS else None
-        await notify(session, order, client.tg_id, "checkout", str(operation.id),
-                     url=url, operation_id=operation.id, purpose=operation.purpose, amount=str(operation.amount),
-                     limit_version=limit.consent_id if limit else 0)
+    if not url or operation.status != OperationStatus.PENDING:
+        return None
+    limit = await session.get(ClientLimit, order.id) if operation.purpose == Purpose.DIAGNOSTICS else None
+    return {"url": url, "operation_id": operation.id, "purpose": operation.purpose, "amount": str(operation.amount),
+            "limit_version": limit.consent_id if limit else 0}
+
+
+def failed_checkout_details(operation, method):
+    return {"operation_id": operation.id, "purpose": operation.purpose, "mode": operation.mode,
+            "amount": str(operation.amount), "last4": method.last4 if method else None,
+            "card": card_key(method) if method else None}
 
 
 def card_key(method) -> str:
@@ -41,6 +53,40 @@ def _ensure_limit_editable(order):
 class Billing:
     def __init__(self, orders: Orders, guard: RulesGuard):
         self.orders, self.guard, self.sessions = orders, guard, orders.sessions
+
+    async def checkout_view(self, session, order, client):
+        purpose = {OrderStatus.ACCEPTED: Purpose.DIAGNOSTICS, OrderStatus.DONE: Purpose.FINAL}.get(order.status)
+        if purpose is None:
+            return None, {}
+        operation = await session.scalar(select(PaymentOp).where(
+            PaymentOp.work_order_id == order.id, PaymentOp.purpose == purpose,
+        ).order_by(PaymentOp.id.desc()).limit(1))
+        if operation is not None and operation.status in NON_CANCELED:
+            details = await checkout_details(session, order, operation)
+            return ("checkout", details) if details else ("checkout_processing", {})
+        method = await self._method(session, client.id)
+        if operation is not None and operation.status == OperationStatus.CANCELED:
+            return "payment_failed_client", failed_checkout_details(operation, method)
+        if purpose == Purpose.FINAL:
+            lines = await self._base_lines(session, order)
+            return "final_offer", await self._final_offer(session, order, lines, method)
+        consent = await self._latest_client_consent(session, order, purpose)
+        if consent is None or order.diagnostics_done_at is not None:
+            line = await self.orders.diagnostic_line(session, order)
+            return "diagnostics_offer", {"amount": str(line.total), "welcome": consent is None}
+        return "diagnostics_waiting", {}
+
+    @staticmethod
+    async def _final_offer(session, order, lines, method):
+        totals = await session.execute(select(PaymentOp.purpose, func.sum(PaymentOp.amount)).where(
+            PaymentOp.work_order_id == order.id, PaymentOp.status == OperationStatus.SUCCEEDED,
+            PaymentOp.purpose.in_((Purpose.DIAGNOSTICS, Purpose.EXTRA)),
+        ).group_by(PaymentOp.purpose))
+        paid = {purpose: total for purpose, total in totals}
+        return {"amount": str(total_amount([snapshot(row) for row in lines])),
+                "last4": method.last4 if method else None, "card": card_key(method) if method else None,
+                "diagnostics_paid": str(paid.get(Purpose.DIAGNOSTICS, 0)),
+                "extra_paid": str(paid.get(Purpose.EXTRA, 0))}
 
     async def diagnostics_ready(self, order_id: int, action: HumanAction):
         async with self.sessions.begin() as session:
@@ -132,11 +178,10 @@ class Billing:
                 return None
             client = await session.get(Client, order.client_id)
             method = await self._method(session, client.id)
-            total = total_amount([snapshot(row) for row in lines])
             consent = await self._latest_client_consent(session, order, Purpose.FINAL, standing=True)
             if method is not None or consent is None:
-                await notify(session, order, client.tg_id, "final_offer", "initial", amount=str(total),
-                             last4=method.last4 if method else None, card=card_key(method) if method else None)
+                await notify(session, order, client.tg_id, "final_offer", "initial",
+                             **await self._final_offer(session, order, lines, method))
                 return None
         return await self._issue(order_id, Purpose.FINAL, consent.id, "invoice")
 
@@ -213,7 +258,8 @@ class Billing:
                 PaymentOp.work_order_id == order_id, PaymentOp.purpose == purpose,
                 PaymentOp.approval_id == consent_id,
             ))
-            if self.guard.status_of(result) == OperationStatus.PENDING:
+            parse_status = self.guard.invoice_status_of if mode == "invoice" else self.guard.payment_status_of
+            if parse_status(result) == OperationStatus.PENDING:
                 await schedule_link(session, order, client, operation)
         return result
 

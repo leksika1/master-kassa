@@ -1,5 +1,5 @@
 import os
-from datetime import time
+from datetime import time, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -7,6 +7,9 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import URL
+
+# The Go worker multiplies a signed 64-bit nanosecond duration by three.
+MAX_REMINDER_HOURS = ((2**63 - 1) // 3) / 3_600_000_000_000
 
 
 def available_cpu_count() -> int:
@@ -88,6 +91,15 @@ class Settings(BaseSettings):
     def local_digest_time(cls, value: time) -> time:
         if value.tzinfo is not None:
             raise ValueError("Use local Moscow time without a timezone")
+        return value
+
+    @field_validator("reminder_hours")
+    @classmethod
+    def validate_reminder_hours(cls, value: float) -> float:
+        if value > MAX_REMINDER_HOURS:
+            raise ValueError("Интервал напоминаний вне допустимого диапазона.") from None
+        if not timedelta(hours=value):
+            raise ValueError("Интервал напоминаний слишком мал.")
         return value
 
     @property

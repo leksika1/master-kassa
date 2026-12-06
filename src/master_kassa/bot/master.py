@@ -9,8 +9,11 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
+from master_kassa.db.models import Client
 from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.states import OrderStatus
+from master_kassa.llm.parser import EstimateParseError
+from master_kassa.services.extra_work import ExtraWork
 from master_kassa.services.orders import FlowError, decode_contact
 
 from .common import action_of, send_long
@@ -89,11 +92,15 @@ async def active_orders(message: Message, runtime):
 MASTER_VERBS = {"open", "diag", "draft", "edit", "confirm", "begin", "done", "close"}
 
 
-async def master_action(callback: CallbackQuery, callback_data: Action, state: FSMContext, runtime):
+async def master_action(callback: CallbackQuery, callback_data: Action, state: FSMContext, runtime, bot: Bot):
     verb, order_id = callback_data.verb, callback_data.order
     actor = callback.from_user.id
     async with runtime.orders.sessions.begin() as session:
         order = await runtime.orders.master_order(session, order_id, actor)
+        if verb == "open":
+            client = await session.get(Client, order.client_id)
+            checkout, _ = await runtime.billing.checkout_view(session, order, client)
+            declined = await ExtraWork.declined_payments(session, order)
     message = callback.message
     if verb == "open":
         buttons = {
@@ -104,10 +111,27 @@ async def master_action(callback: CallbackQuery, callback_data: Action, state: F
             OrderStatus.PAID: ("Закрыть заказ", "close"),
         }
         option = buttons.get(order.status)
-        markup = keyboard([button(option[0], option[1], order.id)]) if option else None
+        rows = [[button(*option, order.id)]] if option else []
+        if order.status == OrderStatus.DIAGNOSTICS_PAID:
+            rows.append([manual_button(order.id)])
         if order.status == OrderStatus.IN_PROGRESS:
-            markup = keyboard(*markup.inline_keyboard, [button("Предложить допработы", "x_new", order.id)])
-        await message.answer(f"Заказ №{order.id} · {LABELS.get(order.status, 'закрыт')}", reply_markup=markup)
+            rows.append([button("Предложить допработы", "x_new", order.id)])
+        for draft in declined:
+            rows.append([button(f"Запросить оплату снова · {money(draft.amount)}", "x_reoffer", order.id,
+                                f"{draft.id}.{draft.details['offer_version']}")])
+        text = f"Заказ №{order.id} · {LABELS.get(order.status, 'закрыт')}"
+        hint = {
+            "checkout": "Клиенту доступна ссылка на оплату.",
+            "checkout_processing": "Проверяем статус оплаты.",
+            "final_offer": "Клиент может выбрать способ оплаты в заказе.",
+            "payment_failed_client": "Оплата отменена. Клиент может запросить новую ссылку в заказе.",
+        }.get(checkout)
+        if hint:
+            text += "\n" + hint
+            if checkout != "checkout_processing":
+                profile = await bot.me()
+                text += f"\nСсылка на заказ для клиента\nhttps://t.me/{profile.username}?start={order.order_token}"
+        await message.answer(text, reply_markup=keyboard(*rows) if rows else None)
     elif verb == "diag":
         result = await runtime.billing.diagnostics_ready(order_id, action_of(callback, "Диагностика готова"))
         await message.answer(
@@ -121,7 +145,8 @@ async def master_action(callback: CallbackQuery, callback_data: Action, state: F
         await state.update_data(order_id=order.id, version=order.revision)
         if verb == "draft":
             await state.set_state(EstimateInput.transcript)
-            await message.answer("Пришлите список работ голосом или текстом.")
+            await message.answer("Пришлите список работ голосом или текстом.",
+                                 reply_markup=keyboard([manual_button(order.id)]))
         else:
             await state.set_state(EstimateInput.manual)
             items = [item for item in runtime.orders.catalog.items if not item.diagnostics]
@@ -159,11 +184,23 @@ async def show_draft(message: Message, order_id: int, revision: int, lines, unma
     await send_long(message, "\n".join(parts), reply_markup=keyboard(options))
 
 
+def manual_button(order_id):
+    return button("Ввести вручную", "edit", order_id)
+
+
+async def show_transcript_draft(message, runtime, order_id, transcript, started=None):
+    try:
+        result = await runtime.orders.propose_transcript(order_id, message.from_user.id, transcript, started)
+    except EstimateParseError as exc:
+        await message.answer(str(exc), reply_markup=keyboard([manual_button(order_id)]))
+        return
+    await show_draft(message, order_id, *result)
+
+
 async def text_estimate(message: Message, state: FSMContext, runtime):
     order_id = (await state.get_data())["order_id"]
     with runtime.orders.expensive.admit(message.from_user.id):
-        result = await runtime.orders.propose_transcript(order_id, message.from_user.id, message.text)
-    await show_draft(message, order_id, *result)
+        await show_transcript_draft(message, runtime, order_id, message.text)
 
 
 async def voice_estimate(message: Message, bot: Bot, state: FSMContext, runtime):
@@ -174,8 +211,7 @@ async def voice_estimate(message: Message, bot: Bot, state: FSMContext, runtime)
         await runtime.orders.master_order(session, order_id, actor)
     with runtime.orders.expensive.admit(actor):
         transcript = await transcribe_voice(bot, message.voice, runtime.stt)
-        result = await runtime.orders.propose_transcript(order_id, actor, transcript, started)
-    await show_draft(message, order_id, *result)
+        await show_transcript_draft(message, runtime, order_id, transcript, started)
 
 
 async def manual_estimate(message: Message, state: FSMContext, runtime):

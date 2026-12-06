@@ -8,6 +8,9 @@ from master_kassa.domain.states import OperationStatus, OrderStatus
 from master_kassa.rules.consent import HumanAction
 from master_kassa.services.orders import FlowError
 
+OWNER_ACTIONS = "/unpaid — неоплаченные заказы\n/digest — сводка за сегодня\nЗадайте вопрос о заказах обычным сообщением."
+
+
 async def owner_dashboard(message: Message, runtime):
     business = await runtime.orders.business()
     if message.from_user.id not in business.owner_tg_ids:
@@ -16,7 +19,7 @@ async def owner_dashboard(message: Message, runtime):
         active = await session.scalar(select(func.count(WorkOrder.id)).where(
             WorkOrder.business_id == business.id, WorkOrder.status != OrderStatus.CLOSED
         ))
-    await message.answer(f"{business.name}\nАктивных заказов: {active}")
+    await message.answer(f"{business.name}\nАктивных заказов: {active}\n\n{OWNER_ACTIONS}")
 
 
 async def reconcile_checkout(message: Message, command: CommandObject, runtime):

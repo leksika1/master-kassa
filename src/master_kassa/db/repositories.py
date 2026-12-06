@@ -11,9 +11,11 @@ from master_kassa.domain.receipt import Contact
 from .models import Approval, BusinessParticipant, Client, EstimateLine, Notification, WorkOrder
 
 OWNER_NOTICES = {"claim_proposal", "owner_reconciliation", "refund_manual", "external_refund_review"}
-MASTER_NOTICES = {"paid_master", "receipt_failed", "payment_failed_master", "provider_unknown", "overdue"}
+MASTER_NOTICES = {"paid_master", "diagnostics_paid_master", "receipt_failed", "payment_failed_master",
+                  "provider_unknown", "overdue", "claim_redo_master", "claim_visit_request"}
 CLIENT_NOTICES = {"checkout", "reminder", "diagnostics_offer", "final_offer", "paid_client",
-                  "receipt_failed_client", "payment_failed_client", "claim_resolution"}
+                  "receipt_failed_client", "payment_failed_client", "claim_resolution", "diagnostics_paid_client",
+                  "claim_visit_time"}
 REFUND_NOTICES = {"refund_status", "refund_receipt"}
 EXTRA_MASTER_NOTICES = {"decline", "question", "partial", "ready", "review", "canceled"}
 EXTRA_CLIENT_NOTICES = {"limit", "offer", "subset", "clarify", "answer", "canceled-card", "canceled-link", "extra-receipt"}

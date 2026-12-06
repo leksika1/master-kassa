@@ -1,5 +1,7 @@
+import re
 from datetime import datetime
 from decimal import DecimalException
+from math import isfinite
 
 from master_kassa.domain.money import parse_amount
 
@@ -69,3 +71,32 @@ def page_object(data: object) -> dict:
     if cursor is not None and not isinstance(cursor, str):
         raise MCPError("Invalid MCP cursor")
     return data
+
+
+def valid_receipt(row: dict) -> bool:
+    try:
+        object_id(row.get("id"))
+    except MCPError:
+        return False
+    items = row.get("items")
+    return (
+        row.get("type") in ("payment", "refund")
+        and row.get("status") in ("pending", "succeeded", "canceled")
+        and isinstance(items, list) and bool(items) and all(_valid_receipt_item(item) for item in items)
+    )
+
+
+def _valid_receipt_item(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    description, amount = item.get("description"), item.get("amount")
+    quantity, vat = item.get("quantity"), item.get("vat_code")
+    return (
+        isinstance(description, str) and bool(description.strip()) and len(description) <= 128
+        and isinstance(amount, dict) and isinstance(amount.get("value"), str)
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", amount["value"]) is not None
+        and isinstance(amount.get("currency"), str) and re.fullmatch(r"[A-Z]{3}", amount["currency"]) is not None
+        and type(quantity) in (float, int) and quantity > 0
+        and (type(quantity) is int or isfinite(quantity))
+        and type(vat) is int and 1 <= vat <= 12
+    )

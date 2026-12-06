@@ -114,7 +114,7 @@ async def in_progress(bot, *, save_card=False, two_lines=False, limit=None):
 async def finish(bot, order, working):
     after = marker(bot)
     await click(bot, MASTER, "Работы готовы", working, contains="Работы завершены")
-    return await bot.tg.wait_message(order.client, contains="Итого", button=INVOICE, after=after)
+    return await bot.tg.wait_message(order.client, contains="К оплате за основной ремонт", button=INVOICE, after=after)
 
 
 async def invoice(bot, order, offer, *, amount="1600.00"):

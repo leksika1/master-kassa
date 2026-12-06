@@ -214,7 +214,7 @@ class RulesGuard:
             current.result = result
             if isinstance(current, RefundOp):
                 current.refund_id = result["id"]
-                current.status = self.status_of(result)
+                current.status = self.refund_status_of(result)
             elif tool == "create_invoice":
                 current.invoice_id = result["id"]
                 current.status = OperationStatus.PENDING
@@ -622,16 +622,28 @@ class RulesGuard:
         return OperationStatus(status)
 
     @staticmethod
-    def status_of(result: dict) -> OperationStatus:
+    def payment_status_of(result: dict) -> OperationStatus:
         match result.get("status"):
-            case "succeeded" | "paid":
+            case "succeeded":
                 return OperationStatus.SUCCEEDED
-            case "canceled" | "expired":
+            case "canceled":
                 return OperationStatus.CANCELED
             case "pending" | "waiting_for_capture":
                 return OperationStatus.PENDING
             case _:
                 raise MCPError("Unknown payment status")
+
+    @staticmethod
+    def invoice_status_of(result: dict) -> OperationStatus:
+        match result.get("status"):
+            case "succeeded" | "paid":
+                return OperationStatus.SUCCEEDED
+            case "canceled" | "expired":
+                return OperationStatus.CANCELED
+            case "pending":
+                return OperationStatus.PENDING
+            case _:
+                raise MCPError("Unknown invoice status")
 
     @classmethod
     def _result(cls, tool: WriteTool, raw: dict, expected: Decimal, mode: str | None) -> MoneyResult:
@@ -639,7 +651,12 @@ class RulesGuard:
             object_id(raw.get("id") if isinstance(raw, dict) else None)
             if parse_amount(raw["amount"]) != expected:
                 raise ValueError("Invalid provider amount")
-            status = cls.refund_status_of(raw) if tool == "create_refund" else cls.status_of(raw)
+            parse_status = {
+                "create_refund": cls.refund_status_of,
+                "create_invoice": cls.invoice_status_of,
+                "create_payment": cls.payment_status_of,
+            }[tool]
+            status = parse_status(raw)
             url = cls.checkout_url(raw)
             if status == OperationStatus.PENDING and mode in {"invoice", "link"} and not url:
                 raise ValueError("Missing payment URL")

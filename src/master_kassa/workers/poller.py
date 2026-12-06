@@ -13,10 +13,11 @@ from master_kassa.db.repositories import locked_order, notify, participant_id
 from master_kassa.domain.money import parse_amount
 from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
 from master_kassa.mcp.arguments import matches_operation
-from master_kassa.mcp.responses import invoice_payment_id, money_object, object_id
+from master_kassa.mcp.responses import invoice_payment_id, money_object, object_id, valid_receipt
 from master_kassa.mcp.types import MCPError
 from master_kassa.rules.guard import RulesGuard
-from master_kassa.services.billing import card_key, schedule_link
+from master_kassa.services.billing import failed_checkout_details, schedule_link
+from master_kassa.services.claims import Claims
 from master_kassa.services.orders import FlowError
 from master_kassa.services.payment_observation import checkout_metadata, record_payment_observation
 
@@ -84,7 +85,11 @@ class Poller:
                         (RefundOp.status == OperationStatus.SUCCEEDED) & or_(
                             RefundOp.receipt_status.is_(None), RefundOp.receipt_status.not_in(TERMINAL_RECEIPTS),
                         ),
-                        (RefundOp.status == OperationStatus.CANCELED) & RefundOp.receipt_status.is_(None),
+                        (RefundOp.status == OperationStatus.CANCELED) & or_(
+                            RefundOp.receipt_status.is_(None),
+                            (RefundOp.receipt_status == REFUND_NO_RECEIPT)
+                            & RefundOp.result["claim_cancellation_handled"].as_boolean().is_not(True),
+                        ),
                     ),
                 ),
             ).order_by(RefundOp.id)))
@@ -99,11 +104,12 @@ class Poller:
                 logger.warning("poll_result_unavailable model=%s id=%s type=%s",
                                model.__name__, operation.id, type(exc).__name__)
 
-    def _verify(self, data, object_id, amount):
+    def _verify(self, data, object_id, amount, *, invoice=False):
         money_object(data)
         if data.get("id") != object_id or parse_amount(data["amount"]) != amount:
             raise MCPError("Unexpected operation identity or amount")
-        return self.guard.status_of(data)
+        parse_status = self.guard.invoice_status_of if invoice else self.guard.payment_status_of
+        return parse_status(data)
 
     async def _payment(self, operation, *, recovered=None):
         if operation.status in (OperationStatus.UNKNOWN, OperationStatus.RESERVED):
@@ -115,7 +121,7 @@ class Poller:
         checkout = {}
         if operation.invoice_id:
             invoice = recovered or await self.guard.get_invoice(operation.invoice_id, **args)
-            status = self._verify(invoice, operation.invoice_id, operation.amount)
+            status = self._verify(invoice, operation.invoice_id, operation.amount, invoice=True)
             checkout = invoice
             invoice_payment = invoice_payment_id(invoice)
             if invoice_payment:
@@ -141,6 +147,8 @@ class Poller:
                 status = payment_status
         receipt = None
         if status == OperationStatus.SUCCEEDED:
+            if operation.purpose == Purpose.DIAGNOSTICS and operation.reconciled_at is None:
+                await self._apply_payment(operation, status, payment_id, payment, None, checkout=checkout)
             try:
                 receipt = await self._receipt(operation.work_order_id, payment_id=payment_id)
             except MCPError:
@@ -154,8 +162,9 @@ class Poller:
         while True:
             page = await self.guard.get_receipts(order_id=order_id, limit=100, **filters)
             matching.extend(row for row in page["items"]
-                            if row.get("type") == receipt_type
-                            and all(row.get(key) == value for key, value in filters.items() if key != "cursor"))
+                            if row.get("type") == receipt_type and valid_receipt(row)
+                            and all(key not in row or row[key] == value
+                                    for key, value in filters.items() if key != "cursor"))
             cursor = page.get("next_cursor")
             if not cursor:
                 break
@@ -212,6 +221,10 @@ class Poller:
         if operation.purpose == Purpose.DIAGNOSTICS and order.status == OrderStatus.ACCEPTED:
             await self._save_card(session, client, payment)
             order.status = OrderStatus.DIAGNOSTICS_PAID
+            await notify(session, order, client.tg_id, "diagnostics_paid_client", str(operation.id),
+                         amount=str(operation.amount))
+            await notify(session, order, order.master_tg_id, "diagnostics_paid_master", str(operation.id),
+                         amount=str(operation.amount))
         elif operation.purpose == Purpose.FINAL and order.status == OrderStatus.DONE:
             order.status = OrderStatus.PAID
 
@@ -270,9 +283,7 @@ class Poller:
         method = await session.scalar(select(SavedPaymentMethod).where(SavedPaymentMethod.client_id == client.id))
         await notify(session, order, order.master_tg_id, "payment_failed_master", key, purpose=operation.purpose)
         await notify(session, order, client.tg_id, "payment_failed_client", key,
-                     operation_id=operation.id, purpose=operation.purpose, mode=operation.mode,
-                     amount=str(operation.amount), last4=method.last4 if method else None,
-                     card=card_key(method) if method else None)
+                     **failed_checkout_details(operation, method))
 
     async def _unresolved(self, observed):
         if observed.status == OperationStatus.RESERVED and now() - utc(observed.created_at) < RESERVATION_TIMEOUT:
@@ -313,7 +324,7 @@ class Poller:
         object_id(identifier)
         get = self.guard.get_invoice if invoice else self.guard.get_payment
         record = await get(identifier, order_id=operation.work_order_id)
-        status = self._verify(record, identifier, operation.amount)
+        status = self._verify(record, identifier, operation.amount, invoice=invoice)
         if not matches_operation(record, operation.idempotency_key):
             raise MCPError("Provider result lacks the order's operation key")
         if invoice and status == OperationStatus.SUCCEEDED and not invoice_payment_id(record):
@@ -401,6 +412,13 @@ class Poller:
             return (await session.get(PaymentOp, operation_id)).status
 
     async def _refund(self, observed):
+        if observed.status == OperationStatus.CANCELED and observed.receipt_status == REFUND_NO_RECEIPT:
+            # The old poller recorded confirmed cancellations without reopening the claim.
+            async with self.sessions.begin() as session:
+                order = await locked_order(session, observed.work_order_id)
+                operation = await session.get(RefundOp, observed.id)
+                await self._refund_notices(session, order, operation, OperationStatus.CANCELED, None)
+            return
         if observed.status in (OperationStatus.UNKNOWN, OperationStatus.RESERVED):
             observed = await self._reconcile_unknown_refund(observed)
             if observed is None:
@@ -532,6 +550,8 @@ class Poller:
 
     @staticmethod
     async def _refund_notices(session, order, operation, status, finalized_receipt):
+        if status == OperationStatus.CANCELED and (operation.result or {}).get("claim_cancellation_handled"):
+            return
         approval = await session.get(Approval, operation.approval_id)
         business = await session.get(Business, order.business_id)
         client = await session.get(Client, order.client_id)
@@ -548,3 +568,6 @@ class Poller:
                 await notify(session, order, recipient, "refund_receipt", f"{operation.id}:{recipient}",
                              role=role, claim_id=claim_id, status=finalized_receipt["status"],
                              fiscal=finalized_receipt.get("fiscal_document_number"))
+        if status == OperationStatus.CANCELED:
+            await Claims.reopen_canceled_refund(session, order, business, claim, approval)
+            operation.result = {**(operation.result or {}), "claim_cancellation_handled": True}
