@@ -11,11 +11,13 @@ from uuid import uuid4
 import pytest
 import yaml
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import GetMe, GetUpdates
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from alembic import command
 from alembic.config import Config
+from aiohttp_socks import ProxyConnectionError
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -199,6 +201,34 @@ async def test_getme_failure_does_not_prevent_financial_polling(monkeypatch, cor
         await asyncio.wait_for(main, 2)
 
 
+async def test_proxy_startup_retries_getme_without_logging_secrets(monkeypatch, caplog):
+    token = "999:placeholder-token"
+    proxy_url = "socks5://test-user:test-password@telegram-proxy:1080"
+    settings = Settings(_env_file=None, telegram_bot_token=token, telegram_proxy=proxy_url)
+    stopping = asyncio.Event()
+    requests = []
+
+    async def telegram(self, bot, method, timeout=None):
+        requests.append(type(method))
+        if requests == [GetMe]:
+            raise ProxyConnectionError(f"Cannot connect using {proxy_url} for {token}")
+        if isinstance(method, GetMe):
+            return User(id=999, is_bot=True, first_name="Test", username="test_bot")
+        assert isinstance(method, GetUpdates)
+        stopping.set()
+        return []
+
+    monkeypatch.setattr(AiohttpSession, "make_request", telegram)
+    async with bot_app.build_bot(settings) as bot:
+        await asyncio.wait_for(
+            telegram_polling.poll_telegram(bot, Dispatcher(), RulesGuard(None, None), stopping), 5,
+        )
+    assert requests == [GetMe, GetMe, GetUpdates]
+    assert "telegram_poll_retry type=TelegramNotSent" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+    assert all(secret not in caplog.text for secret in (token, proxy_url, "test-user", "test-password"))
+
+
 @pytest.fixture
 async def postgres_url(monkeypatch):
     url = os.getenv("OPS_TEST_POSTGRES_URL")
@@ -287,12 +317,44 @@ def test_dokploy_compose_hardens_app_and_requires_production_mode():
     assert bot["environment"]["MCP_MODE"].startswith("${MCP_MODE:?")
     assert bot["stop_grace_period"] == "2m"
     assert bot["volumes"] == ["whisper_models:/var/cache/master-kassa/huggingface"]
-    for service in (bot, services["migrations"]):
+    for service in (bot, services["migrations"], services["xray-config"], services["telegram-proxy"]):
         assert service["read_only"]
         assert service["cap_drop"] == ["ALL"]
         assert "no-new-privileges:true" in service["security_opt"]
         assert any(mount.startswith("/tmp:") for mount in service["tmpfs"])
+    for service in (bot, services["migrations"], services["xray-config"]):
         assert service["build"] == "."
+
+
+def test_dokploy_xray_sidecar_uses_a_private_config_volume_and_pinned_image():
+    compose = yaml.safe_load((ROOT / "compose.dokploy.yaml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    init, proxy = services["xray-config"], services["telegram-proxy"]
+    xray_keys = ("XRAY_PROXY_URI", "XRAY_SUBSCRIPTION_URL", "XRAY_SERVERS", "XRAY_MAX_SERVERS")
+    assert init["environment"] == {key: "${" + key + ":-}" for key in xray_keys}
+    assert init["networks"] == ["xray_config_egress"]
+    assert "xray_config_egress" in compose["networks"]
+    assert all("xray_config_egress" not in service.get("networks", []) for name, service in services.items()
+               if name != "xray-config")
+    assert "env_file" not in init
+    for app in ("bot", "migrations"):
+        assert all(services[app]["environment"][key] == "" for key in xray_keys)
+    assert "xray_config" in compose["volumes"]
+    [writer_mount] = init["volumes"]
+    volume, target = writer_mount.split(":")
+    assert volume == "xray_config"
+    assert init["command"] == ["python", "-m", "master_kassa.proxy.xray_config", "--out", f"{target}/config.json"]
+    assert re.fullmatch(r"ghcr\.io/xtls/xray-core:[^@]+@sha256:[0-9a-f]{64}", proxy["image"])
+    assert proxy["command"] == ["run", "-c", "/etc/xray/config.json"]
+    assert proxy["volumes"] == [
+        {"type": "volume", "source": "xray_config", "target": "/etc/xray",
+         "read_only": True, "volume": {"nocopy": True}},
+    ]
+    assert "ports" not in proxy and "network_mode" not in proxy
+    assert proxy["logging"]["driver"] == "none"
+    assert proxy["restart"] == "unless-stopped"
+    assert proxy["depends_on"]["xray-config"]["condition"] == "service_completed_successfully"
+    assert services["bot"]["depends_on"]["telegram-proxy"]["condition"] == "service_started"
 
 
 def test_all_external_github_actions_are_pinned():

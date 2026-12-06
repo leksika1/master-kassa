@@ -188,7 +188,11 @@ jobs:
       - name: Build the tested commit
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          docker compose -f compose.dokploy.yaml build bot migrations
+          docker compose -f compose.dokploy.yaml build bot migrations xray-config
+      - name: Smoke-test the Xray config volume
+        run: |
+          docker compose -f compose.dokploy.yaml run --rm --no-deps -T -e XRAY_PROXY_URI= xray-config
+          docker compose -f compose.dokploy.yaml run --rm --no-deps -T telegram-proxy run -test -c /etc/xray/config.json
       - name: Audit Python packages in the image
         run: |
           docker compose -f compose.dokploy.yaml run --rm --no-deps -T bot \

@@ -4,18 +4,25 @@ x-logging: &rotating-logs
     max-size: "10m"
     max-file: "3"
 
-x-app: &app
-  build: .
+x-hardened: &hardened
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777"]
+
+x-app: &app
+  <<: *hardened
+  build: .
   env_file:
     - path: .env
       required: false
   environment: &app-env
     DATABASE_HOST: postgres
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Dokploy}
+    XRAY_PROXY_URI: ""
+    XRAY_SUBSCRIPTION_URL: ""
+    XRAY_SERVERS: ""
+    XRAY_MAX_SERVERS: ""
   logging: *rotating-logs
 
 services:
@@ -40,6 +47,40 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  xray-config:
+    <<: *hardened
+    build: .
+    environment:
+      XRAY_PROXY_URI: ${XRAY_PROXY_URI:-}
+      XRAY_SUBSCRIPTION_URL: ${XRAY_SUBSCRIPTION_URL:-}
+      XRAY_SERVERS: ${XRAY_SERVERS:-}
+      XRAY_MAX_SERVERS: ${XRAY_MAX_SERVERS:-}
+    networks: [xray_config_egress]
+    command: ["python", "-m", "master_kassa.proxy.xray_config", "--out", "/var/cache/master-kassa/huggingface/config.json"]
+    volumes:
+      # Docker initializes this separate volume from a directory owned by the app user.
+      - xray_config:/var/cache/master-kassa/huggingface
+    logging: *rotating-logs
+  telegram-proxy:
+    <<: *hardened
+    image: ghcr.io/xtls/xray-core:26.10.31@sha256:ceabeac03a89d991d2a247361825c1d1d2e9c91cd5dc010f298c7dc0c2f325c9
+    user: "10001:10001"
+    command: ["run", "-c", "/etc/xray/config.json"]
+    volumes:
+      - type: volume
+        source: xray_config
+        target: /etc/xray
+        read_only: true
+        volume:
+          nocopy: true
+    restart: unless-stopped
+    depends_on:
+      xray-config:
+        condition: service_completed_successfully
+        restart: true
+    # Xray startup diagnostics can contain values from its configuration.
+    logging:
+      driver: none
   bot:
     <<: *app
     environment:
@@ -53,7 +94,13 @@ services:
     depends_on:
       migrations:
         condition: service_completed_successfully
+      telegram-proxy:
+        condition: service_started
 
 volumes:
   postgres_data:
   whisper_models:
+  xray_config:
+
+networks:
+  xray_config_egress:
