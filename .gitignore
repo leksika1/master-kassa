@@ -11,3 +11,4 @@ dist/
 *.sqlite3
 precheck.md
 .build-tmp/
+go/.cache/
