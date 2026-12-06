@@ -44,6 +44,10 @@ jobs:
         env:
           OPS_TEST_POSTGRES_URL: postgresql+asyncpg://master_kassa:ci-placeholder@127.0.0.1:5432/master_kassa
         run: python -m pytest -q
+      - name: Test PostgreSQL payment concurrency
+        env:
+          TEST_DATABASE_URL: postgresql+asyncpg://master_kassa:ci-placeholder@127.0.0.1:5432/master_kassa
+        run: python -m pytest -q -m postgres
       - name: Check PostgreSQL migrations
         env:
           DATABASE_URL: postgresql+asyncpg://master_kassa:ci-placeholder@127.0.0.1:5432/master_kassa

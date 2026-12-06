@@ -6,11 +6,9 @@ from master_kassa.config import Settings
 from master_kassa.db.models import Base
 from master_kassa.db.session import connect
 
-url = Settings().database_connection_url
-
 
 def offline():
-    context.configure(url=url, target_metadata=Base.metadata, literal_binds=True,
+    context.configure(url=Settings().database_connection_url, target_metadata=Base.metadata, literal_binds=True,
                       dialect_opts={"paramstyle": "named"})
     with context.begin_transaction():
         context.run_migrations()
@@ -23,7 +21,7 @@ def migrate(connection):
 
 
 async def online():
-    engine, _ = connect(url)
+    engine, _ = connect(Settings().database_connection_url)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(migrate)
@@ -35,5 +33,7 @@ async def online():
 
 if context.is_offline_mode():
     offline()
+elif (connection := context.config.attributes.get("connection")) is not None:
+    migrate(connection)
 else:
     asyncio.run(online())
