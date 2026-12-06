@@ -17,12 +17,13 @@ ENDPOINT = "https://mcp.yookassa.ru/hackathon"
 
 
 class YooKassaMCP:
-    def __init__(self, token: SecretStr, timeout: float = 12, read_attempts: int = 3):
+    def __init__(self, token: SecretStr, timeout: float = 12, read_attempts: int = 3, *, endpoint: str | None = None):
         if not token.get_secret_value().strip():
             raise ValueError("YOOKASSA_MCP_TOKEN is required")
         self._token = token
         self.timeout = timeout
         self.read_attempts = read_attempts
+        self.endpoint = endpoint
         self._preferred = "http"
         for name in ("mcp", "httpx", "httpcore"):
             logging.getLogger(name).setLevel(logging.CRITICAL + 1)
@@ -30,6 +31,7 @@ class YooKassaMCP:
     @asynccontextmanager
     async def _session(self) -> AsyncIterator[ClientSession]:
         headers = {"Authorization": f"Bearer {self._token.get_secret_value()}"}
+        endpoint = self.endpoint or ENDPOINT
         transports = (self._preferred, "sse" if self._preferred == "http" else "http")
         for transport in transports:
             initialized = False
@@ -41,11 +43,11 @@ class YooKassaMCP:
                                 self._sse_http(headers=headers, timeout=self.timeout)
                             )
                             reader, writer, _ = await stack.enter_async_context(
-                                streamable_http_client(ENDPOINT, http_client=http)
+                                streamable_http_client(endpoint, http_client=http)
                             )
                         else:
                             reader, writer = await stack.enter_async_context(sse_client(
-                                ENDPOINT, headers=headers, timeout=self.timeout,
+                                endpoint, headers=headers, timeout=self.timeout,
                                 sse_read_timeout=self.timeout, httpx_client_factory=self._sse_http,
                             ))
                         session = await stack.enter_async_context(ClientSession(
