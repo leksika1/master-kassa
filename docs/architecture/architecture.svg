@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="title description">
+  <title id="title">Архитектура «Мастер-Кассы»</title>
+  <desc id="description">Три роли в Telegram, прокси Xray, ядро бота на Python, PostgreSQL, OpenAI-совместимый API и ЮKassa MCP. Синяя стрелка показывает путь записи денежных операций через RulesGuard.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1l8 4-8 4" fill="none" stroke="#68717c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="money-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1l8 4-8 4" fill="none" stroke="#0070F0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text {font-family: Inter, 'Segoe UI', Arial, sans-serif; fill: #262932}
+      .title {font-size: 60px; font-weight: 700}
+      .subtitle {font-size: 27px; fill: #4a505b}
+      .section {font-size: 20px; font-weight: 700; letter-spacing: 1px; fill: #4a505b}
+      .heading {font-size: 27px; font-weight: 700}
+      .compact-heading {font-size: 22px; font-weight: 700}
+      .role {font-size: 23px; font-weight: 600}
+      .body {font-size: 21px; fill: #4a505b}
+      .tool {font-size: 20px}
+      .tool-heading {font-size: 20px; font-weight: 700}
+      .card {fill: #f5f6f7; stroke: #dfe3e7; stroke-width: 1.5}
+      .core {fill: #f9fafb; stroke: #dfe3e7; stroke-width: 1.5}
+      .money-card {fill: #f5f6f7; stroke: #0070F0; stroke-width: 1.8}
+      .link {fill: none; stroke: #68717c; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round}
+      .money-link {stroke: #0070F0}
+      .blue {fill: #0070F0}
+    </style>
+  </defs>
+
+  <rect width="1920" height="1080" fill="#fff"/>
+  <text class="title" x="72" y="106">Архитектура «Мастер-Кассы»</text>
+  <text class="subtitle" x="72" y="152">Telegram-агент для автосервисов на ЮKassa MCP</text>
+
+  <text class="section" x="72" y="220">РОЛИ В TELEGRAM</text>
+  <text class="section" x="290" y="220">TELEGRAM И ПРОКСИ</text>
+  <text class="section" x="618" y="220">БОТ НА VPS В РОССИИ</text>
+  <text class="section" x="1392" y="220">ДАННЫЕ И ВНЕШНИЕ API</text>
+
+  <g>
+    <rect class="card" x="72" y="244" width="175" height="52" rx="10"/>
+    <rect class="card" x="72" y="310" width="175" height="52" rx="10"/>
+    <rect class="card" x="72" y="376" width="175" height="52" rx="10"/>
+    <text class="role" x="91" y="278">Мастер</text>
+    <text class="role" x="91" y="344">Клиент</text>
+    <text class="role" x="91" y="410">Владелец</text>
+    <path class="link" d="M247 270H269V402H247 M247 336H269"/>
+    <path class="link" d="M269 284H290" marker-end="url(#arrow)"/>
+  </g>
+
+  <g>
+    <rect class="card" x="290" y="244" width="284" height="82" rx="10"/>
+    <text class="heading" x="310" y="279">Telegram Bot API</text>
+    <text class="body" x="310" y="307">Сообщения и события</text>
+
+    <rect class="card" x="290" y="370" width="284" height="140" rx="10"/>
+    <text class="heading" x="310" y="406">telegram-proxy</text>
+    <text class="body" x="310" y="435">Xray · SOCKS5</text>
+    <text class="body" x="310" y="463">Поддержка VLESS/Reality</text>
+    <text class="body" x="310" y="491">leastPing при ≥ 2 узлах</text>
+
+    <rect class="card" x="290" y="553" width="284" height="112" rx="10"/>
+    <text class="heading" x="310" y="589">xray-config</text>
+    <text class="body" x="310" y="617">Собирает настройки Xray</text>
+    <text class="body" x="310" y="645">из VPN-подписки или URI</text>
+
+    <path class="link" d="M432 370V326" marker-end="url(#arrow)"/>
+    <path class="link" d="M432 553V510" marker-end="url(#arrow)"/>
+  </g>
+
+  <g>
+    <rect class="core" x="618" y="244" width="730" height="640" rx="14"/>
+    <text class="heading" x="642" y="284">Ядро бота</text>
+    <text class="body" x="642" y="317">Go (основной) · Python (эталон и миграции)</text>
+
+    <rect class="card" x="642" y="343" width="682" height="58" rx="9"/>
+    <text class="heading" x="662" y="381">Обработчики Telegram и роли</text>
+    <path class="link" d="M642 383H574" marker-end="url(#arrow)"/>
+
+    <rect class="card" x="642" y="422" width="329" height="83" rx="9"/>
+    <text class="compact-heading" x="660" y="457">STT-сервис · faster-whisper</text>
+    <text class="body" x="660" y="486">Python · large-v3-turbo · CPU int8</text>
+
+    <rect class="card" x="995" y="422" width="329" height="83" rx="9"/>
+    <text class="heading" x="1013" y="457">Кодификатор · YAML</text>
+    <text class="body" x="1013" y="486">Прайс-лист и расчёт в коде</text>
+
+    <rect class="card" x="642" y="525" width="682" height="124" rx="9"/>
+    <text class="heading" x="662" y="557">Слой LLM</text>
+    <text class="body" x="662" y="584">Разбор текста после STT · да, нет, частично, вопрос</text>
+    <text class="body" x="662" y="610">Объяснения, разбор претензий и вопросы владельца</text>
+    <text class="body" x="662" y="636">Планирует чтение MCP · токен остаётся в клиенте MCP</text>
+
+    <rect class="card" x="642" y="668" width="329" height="192" rx="9"/>
+    <text class="heading" x="660" y="704">Фоновые задачи</text>
+    <text class="body" x="660" y="733">Опрос статусов MCP и сверка</text>
+    <text class="body" x="660" y="760">Напоминания о согласии</text>
+    <text class="body" x="660" y="786">с учётом тихих часов</text>
+    <text class="body" x="660" y="813">Напоминания о долгах</text>
+    <text class="body" x="660" y="840">Сводка владельцу</text>
+
+    <rect class="money-card" x="995" y="668" width="329" height="192" rx="9"/>
+    <text class="heading blue" x="1013" y="704">RulesGuard</text>
+    <text class="body" x="1013" y="733">Платежи, счета и возвраты</text>
+    <text class="body" x="1013" y="760">Общий лимит на допработы</text>
+    <text class="body" x="1013" y="786">Согласие на версию сметы</text>
+    <text class="body" x="1013" y="813">Ключи идемпотентности</text>
+    <text class="body" x="1013" y="840">Возврат в пределах остатка</text>
+    <path class="link" d="M971 732H995" marker-end="url(#arrow)"/>
+  </g>
+
+  <g>
+    <rect class="card" x="1392" y="244" width="456" height="178" rx="10"/>
+    <text class="heading" x="1416" y="282">PostgreSQL 16</text>
+    <text class="body" x="1416" y="311">Заказы и версии смет</text>
+    <text class="body" x="1416" y="338">Согласия · сумма, позиции, версия,</text>
+    <text class="body" x="1416" y="365">время, текст и срок действия</text>
+    <text class="body" x="1416" y="392">Операции и аудит · схема Alembic</text>
+    <path class="link" d="M1348 372H1392" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+
+    <rect class="card" x="1392" y="442" width="456" height="112" rx="10"/>
+    <text class="heading" x="1416" y="484">OpenAI-совместимый API</text>
+    <text class="body" x="1416" y="519">Запросы к языковой модели</text>
+    <path class="link" d="M1324 554H1369V510H1392" marker-end="url(#arrow)"/>
+
+    <rect class="card" x="1392" y="574" width="456" height="310" rx="10"/>
+    <text class="heading" x="1416" y="612">ЮKassa MCP</text>
+    <text class="body" x="1416" y="642">mcp.yookassa.ru/hackathon</text>
+    <text class="body" x="1416" y="669">Streamable HTTP</text>
+    <path d="M1416 685H1824" stroke="#dfe3e7" stroke-width="1.5"/>
+    <text class="tool-heading blue" x="1416" y="714">Запись</text>
+    <text class="tool-heading" x="1605" y="714">Чтение</text>
+    <text class="tool" x="1416" y="740">create_payment</text>
+    <text class="tool" x="1416" y="765">create_invoice</text>
+    <text class="tool" x="1416" y="790">create_refund</text>
+    <text class="tool" x="1605" y="740">get_payment</text>
+    <text class="tool" x="1605" y="765">get_payments_list</text>
+    <text class="tool" x="1605" y="790">get_invoice</text>
+    <text class="tool" x="1605" y="815">get_refund</text>
+    <text class="tool" x="1605" y="840">get_refunds_list</text>
+    <text class="tool" x="1605" y="865">get_receipts</text>
+    <path class="link money-link" d="M1324 711H1392" marker-end="url(#money-arrow)"/>
+    <path class="link" d="M1324 761H1392" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  </g>
+
+  <g>
+    <rect class="card" x="72" y="921" width="862" height="112" rx="10"/>
+    <text class="heading" x="96" y="957">GitHub Actions CI</text>
+    <text class="body" x="96" y="987">Unit, интеграция и black-box e2e на имитациях Telegram и MCP</text>
+    <text class="body" x="96" y="1014">Деплой только после e2e на Go · pip-audit · actions по SHA</text>
+    <path class="link" d="M934 977H986" marker-end="url(#arrow)"/>
+
+    <rect class="card" x="986" y="921" width="862" height="112" rx="10"/>
+    <text class="heading" x="1010" y="957">Dokploy</text>
+    <text class="body" x="1010" y="987">Docker Compose · защита бота, миграций и Xray</text>
+    <text class="body" x="1010" y="1014">read_only · cap_drop: ALL · no-new-privileges</text>
+  </g>
+</svg>

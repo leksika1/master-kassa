@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="title description">
+  <title id="title">Оплата допработ в «Мастер-Кассе»</title>
+  <desc id="description">От голосовой сметы и согласия клиента до списания с сохранённой карты и уведомлений после регистрации чека. В каждом столбце шаги идут сверху вниз.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1l8 4-8 4" fill="none" stroke="#68717c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="money-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1l8 4-8 4" fill="none" stroke="#0070F0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text {font-family: Inter, 'Segoe UI', Arial, sans-serif; fill: #262932}
+      .title {font-size: 60px; font-weight: 700}
+      .subtitle {font-size: 27px; fill: #4a505b}
+      .section {font-size: 21px; font-weight: 700; letter-spacing: 1px; fill: #4a505b}
+      .heading {font-size: 32px; font-weight: 700}
+      .body {font-size: 24px; fill: #4a505b}
+      .card {fill: #f5f6f7; stroke: #dfe3e7; stroke-width: 1.5}
+      .money-card {fill: #f5f6f7; stroke: #0070F0; stroke-width: 1.8}
+      .link {fill: none; stroke: #68717c; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrow)}
+      .money-link {stroke: #0070F0; marker-end: url(#money-arrow)}
+      .blue {fill: #0070F0}
+    </style>
+  </defs>
+
+  <rect width="1920" height="1080" fill="#fff"/>
+  <text class="title" x="72" y="112">Оплата допработ</text>
+  <text class="subtitle" x="72" y="160">Успешное списание с сохранённой карты</text>
+
+  <text class="section" x="72" y="233">ПОДГОТОВКА СМЕТЫ</text>
+  <text class="section" x="703" y="233">СОГЛАСИЕ И ВЫПОЛНЕНИЕ</text>
+  <text class="section blue" x="1334" y="233">СПИСАНИЕ И ЧЕК</text>
+
+  <g>
+    <rect class="card" x="72" y="260" width="514" height="140" rx="12"/>
+    <text class="heading" x="100" y="323">Мастер диктует</text>
+    <text class="body" x="100" y="361">Голосовое сообщение в Telegram</text>
+
+    <rect class="card" x="72" y="445" width="514" height="140" rx="12"/>
+    <text class="heading" x="100" y="508">STT распознаёт голос</text>
+    <text class="body" x="100" y="546">Локальный faster-whisper</text>
+
+    <rect class="card" x="72" y="630" width="514" height="140" rx="12"/>
+    <text class="heading" x="100" y="693">LLM разбирает текст</text>
+    <text class="body" x="100" y="731">Коды и количество работ</text>
+
+    <rect class="card" x="72" y="815" width="514" height="140" rx="12"/>
+    <text class="heading" x="100" y="878">Бот рассчитывает смету</text>
+    <text class="body" x="100" y="916">Цены из YAML · расчёт в коде</text>
+
+    <path class="link" d="M329 400V445"/>
+    <path class="link" d="M329 585V630"/>
+    <path class="link" d="M329 770V815"/>
+    <path class="link" d="M586 885H644V330H703"/>
+  </g>
+
+  <g>
+    <rect class="card" x="703" y="260" width="514" height="140" rx="12"/>
+    <text class="heading" x="731" y="323">Мастер подтверждает</text>
+    <text class="body" x="731" y="361">Состав работ и сумму сметы</text>
+
+    <rect class="card" x="703" y="445" width="514" height="140" rx="12"/>
+    <text class="heading" x="731" y="492">Согласие клиента</text>
+    <text class="body" x="731" y="530">Действующий лимит или явное «да»</text>
+    <text class="body" x="731" y="559">Согласие на текущую версию сметы</text>
+
+    <rect class="card" x="703" y="630" width="514" height="140" rx="12"/>
+    <text class="heading" x="731" y="693">Мастер завершает работы</text>
+    <text class="body" x="731" y="731">Нажимает «Допработы выполнены»</text>
+
+    <rect class="money-card" x="703" y="815" width="514" height="140" rx="12"/>
+    <text class="heading blue" x="731" y="862">RulesGuard</text>
+    <text class="body" x="731" y="900">Проверяет согласие, версию и сумму</text>
+    <text class="body" x="731" y="929">Резервирует ключ идемпотентности</text>
+
+    <path class="link" d="M960 400V445"/>
+    <path class="link" d="M960 585V630"/>
+    <path class="link" d="M960 770V815"/>
+    <path class="link money-link" d="M1217 885H1275V330H1334"/>
+  </g>
+
+  <g>
+    <rect class="money-card" x="1334" y="260" width="514" height="140" rx="12"/>
+    <text class="heading blue" x="1362" y="307">create_payment</text>
+    <text class="body" x="1362" y="345">ЮKassa MCP получает</text>
+    <text class="body" x="1362" y="374">payment_method_id и receipt</text>
+
+    <rect class="card" x="1334" y="445" width="514" height="140" rx="12"/>
+    <text class="heading" x="1362" y="508">get_payment</text>
+    <text class="body" x="1362" y="546">Фоновый опрос до succeeded</text>
+
+    <rect class="card" x="1334" y="630" width="514" height="140" rx="12"/>
+    <text class="heading" x="1362" y="693">get_receipts</text>
+    <text class="body" x="1362" y="731">Бот проверяет регистрацию чека</text>
+
+    <rect class="card" x="1334" y="815" width="514" height="140" rx="12"/>
+    <text class="heading" x="1362" y="862">Уведомления в Telegram</text>
+    <text class="body" x="1362" y="900">Клиенту — данные чека</text>
+    <text class="body" x="1362" y="929">Мастеру — «Оплачено»</text>
+
+    <path class="link" d="M1591 400V445"/>
+    <path class="link" d="M1591 585V630"/>
+    <path class="link" d="M1591 770V815"/>
+  </g>
+</svg>
