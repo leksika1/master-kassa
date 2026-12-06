@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,7 +93,8 @@ func (r *Real) call(ctx context.Context, tool string, args Object) (Object, bool
 		return nil, true, ErrUnavailable
 	}
 	payload, ok := result.StructuredContent.(map[string]any)
-	if result.StructuredContent == nil {
+	raw, rawJSON := result.StructuredContent.(json.RawMessage)
+	if result.StructuredContent == nil || rawJSON && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		for _, part := range result.Content {
 			if text, okText := part.(*sdk.TextContent); okText {
 				var candidate Object

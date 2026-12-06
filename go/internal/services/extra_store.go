@@ -29,7 +29,8 @@ func (s ExtraStore) RecoverableDrafts(ctx context.Context, business int64) ([]ex
 	rows, err := s.Orders.DB.Query(ctx, `select w.id,a.id from approvals a join work_orders w on w.id=a.work_order_id
   where w.business_id=$1 and w.status<>'closed' and a.type='extra_draft' and a.details->>'state'='done'
   and not exists(select 1 from payment_ops p where p.work_order_id=w.id and p.purpose='extra'
-   and p.approval_id::text=a.details->>'consent_id') order by a.id`, business)
+   and p.approval_id::text=a.details->>'consent_id'
+   and (p.status<>'not_sent' or p.created_at>now()-interval '1 minute')) order by a.id`, business)
 	return db.All(rows, err, func(row db.Scanner) (extrawork.DraftRef, error) {
 		var ref extrawork.DraftRef
 		err := row.Scan(&ref.OrderID, &ref.DraftID)

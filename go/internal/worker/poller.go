@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +24,7 @@ type Poller struct {
 	BusinessID              int
 	Interval, ReminderAfter time.Duration
 	handlers                []tickHandler
+	periodic                []periodicHandler
 	PaymentFailed           func(context.Context, pgx.Tx, db.Order, db.Client, db.Operation) (bool, error)
 	PaymentSucceeded        func(context.Context, pgx.Tx, db.Client, db.Operation, mcp.Object) error
 	PaymentReceipt          func(context.Context, pgx.Tx, db.Order, db.Client, db.Operation) (bool, error)
@@ -30,9 +32,20 @@ type Poller struct {
 }
 
 func (p *Poller) Run(ctx context.Context) {
+	var tasks sync.WaitGroup
+	for _, handler := range p.periodic {
+		tasks.Go(func() {
+			runInterval(ctx, handler.interval, func() { handler.run(ctx) })
+		})
+	}
+	defer tasks.Wait()
+	runInterval(ctx, p.Interval, func() { p.Tick(ctx) })
+}
+
+func runInterval(ctx context.Context, interval time.Duration, tick func()) {
 	for ctx.Err() == nil {
-		p.Tick(ctx)
-		timer := time.NewTimer(p.Interval)
+		tick()
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -47,19 +60,22 @@ type tickHandler struct {
 	tick func(context.Context) error
 }
 
+func (h tickHandler) run(ctx context.Context) {
+	if err := h.tick(ctx); err != nil && ctx.Err() == nil {
+		slog.Error("poll_handler_failed", "handler", h.name, "type", fmt.Sprintf("%T", err))
+	}
+}
+
+type periodicHandler struct {
+	tickHandler
+	interval time.Duration
+}
+
 func (p *Poller) OnTick(name string, tick func(context.Context) error) {
 	p.handlers = append(p.handlers, tickHandler{name, tick})
 }
 func (p *Poller) RegisterPeriodic(name string, interval time.Duration, tick func(context.Context) error) {
-	var next time.Time
-	p.OnTick(name, func(ctx context.Context) error {
-		if time.Now().Before(next) {
-			return nil
-		}
-		err := tick(ctx)
-		next = time.Now().Add(interval)
-		return err
-	})
+	p.periodic = append(p.periodic, periodicHandler{tickHandler{name, tick}, interval})
 }
 func (p *Poller) Tick(ctx context.Context) {
 	handlers := []tickHandler{{"payments", p.payments}}
@@ -67,9 +83,7 @@ func (p *Poller) Tick(ctx context.Context) {
 		handlers = append(handlers, tickHandler{"refunds", p.refunds})
 	}
 	for _, handler := range append(handlers, p.handlers...) {
-		if err := handler.tick(ctx); err != nil && ctx.Err() == nil {
-			slog.Error("poll_handler_failed", "handler", handler.name, "type", fmt.Sprintf("%T", err))
-		}
+		handler.run(ctx)
 	}
 }
 func (p *Poller) payments(ctx context.Context) error {
@@ -98,7 +112,7 @@ func (p *Poller) process(ctx context.Context, model string, ops []db.Operation, 
 func (p *Poller) get(ctx context.Context, tool, id string, order int) (mcp.Object, error) {
 	return p.Guard.Read(ctx, tool, mcp.Object{"id": id}, &order)
 }
-func verify(data mcp.Object, id string, op db.Operation) (string, error) {
+func verify(data mcp.Object, id string, op db.Operation, invoice bool) (string, error) {
 	if mcp.MoneyObject(data) != nil || data["id"] != id {
 		return "", mcp.ErrResponse
 	}
@@ -106,7 +120,10 @@ func verify(data mcp.Object, id string, op db.Operation) (string, error) {
 	if err != nil || !amount.Equal(op.Amount) {
 		return "", mcp.ErrResponse
 	}
-	return mcp.Status(data)
+	if invoice {
+		return mcp.InvoiceStatus(data)
+	}
+	return mcp.PaymentStatus(data)
 }
 func (p *Poller) payment(ctx context.Context, op db.Operation, recovered mcp.Object) error {
 	if op.Status == domain.Unknown || op.Status == domain.Reserved {
@@ -124,7 +141,7 @@ func (p *Poller) payment(ctx context.Context, op db.Operation, recovered mcp.Obj
 				return err
 			}
 		}
-		status, err = verify(invoice, op.InvoiceID, op)
+		status, err = verify(invoice, op.InvoiceID, op, true)
 		if err != nil {
 			return err
 		}
@@ -153,7 +170,7 @@ func (p *Poller) payment(ctx context.Context, op db.Operation, recovered mcp.Obj
 				return err
 			}
 		}
-		paymentStatus, err := verify(payment, paymentID, op)
+		paymentStatus, err := verify(payment, paymentID, op, false)
 		if err != nil {
 			return err
 		}
@@ -172,7 +189,7 @@ func (p *Poller) payment(ctx context.Context, op db.Operation, recovered mcp.Obj
 	var receipt mcp.Object
 	if status == domain.Succeeded {
 		var err error
-		receipt, err = p.receipt(ctx, op.OrderID, "payment", paymentID)
+		receipt, err = p.receipt(ctx, op, paymentID, "")
 		if err != nil {
 			slog.Warn("receipt_unavailable", "operation_id", op.ID)
 		}
@@ -183,23 +200,25 @@ func terminalReceipt(status string) bool {
 	return status == domain.Succeeded || status == domain.Canceled
 }
 
-func (p *Poller) receipt(ctx context.Context, order int, kind, id string) (mcp.Object, error) {
-	field := kind + "_id"
-	args := mcp.Object{field: id, "limit": 100}
+func (p *Poller) receipt(ctx context.Context, op db.Operation, paymentID, refundID string) (mcp.Object, error) {
+	args := mcp.Object{"limit": 100}
+	if refundID == "" {
+		args["payment_id"] = paymentID
+	} else {
+		args["refund_id"] = refundID
+	}
 	seen := map[string]bool{}
 	matches := map[string]mcp.Object{}
 	for {
-		page, err := p.Guard.Read(ctx, "get_receipts", args, &order)
+		page, err := p.Guard.Read(ctx, "get_receipts", args, &op.OrderID)
 		if err != nil {
 			return nil, err
 		}
 		items, _ := mcp.Items(page)
 		for _, row := range items {
-			if row["type"] == kind && row[field] == id {
-				status := mcp.Text(row, "status")
-				if matches[status] == nil {
-					matches[status] = row
-				}
+			status := mcp.Text(row, "status")
+			if matches[status] == nil && mcp.ReceiptMatches(row, paymentID, refundID, op.Amount) {
+				matches[status] = row
 			}
 		}
 		cursor := mcp.Text(page, "next_cursor")
@@ -317,7 +336,7 @@ func (p *Poller) findOperation(ctx context.Context, op db.Operation, id string) 
 	if err != nil {
 		return nil, err
 	}
-	status, err := verify(record, id, op)
+	status, err := verify(record, id, op, isInvoice)
 	if err != nil || !mcp.Matches(record, op.Key) {
 		return nil, mcp.ErrResponse
 	}

@@ -17,8 +17,8 @@ type Store interface {
 	// MasterOrders mirrors Orders.master_orders: at most 30 non-closed orders, newest ID first.
 	MasterOrders(ctx context.Context, businessID, actor int64) ([]Order, error)
 	// RecoverableDrafts mirrors ExtraWorkPoller.recover_extra_payments: extra_draft in
-	// state done on a non-closed tenant order, with no extra payment_ops row of any status
-	// for the draft's current consent_id.
+	// state done on a non-closed tenant order, with no extra payment for the current
+	// consent or a confirmed pre-send failure at least one minute old.
 	RecoverableDrafts(ctx context.Context, businessID int64) ([]DraftRef, error)
 }
 

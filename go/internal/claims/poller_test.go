@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -39,11 +40,19 @@ func TestRefundPollerStatusAndLateReceipt(t *testing.T) {
 					}
 					if filter.Cursor == "" {
 						next := "next"
-						return page(&next, fields(map[string]any{"type": "payment", "refund_id": "r1", "status": succeeded})), nil
+						return page(&next, fields(map[string]any{"type": "refund", "refund_id": "r1", "status": succeeded})), nil
 					}
-					return page(nil, fields(map[string]any{
-						"type": "refund", "refund_id": "r1", "status": receiptStatus, "fiscal_document_number": "123",
-					})), nil
+					valid := map[string]any{
+						"id": "receipt-r1", "type": "refund", "status": receiptStatus, "fiscal_document_number": "123",
+						"items": []map[string]any{{"description": "Refunded item", "quantity": 3, "amount": receiptAmount{"1725.00", "RUB"}, "vat_code": 1}},
+					}
+					wrongRefund, wrongPayment, wrongTotal := maps.Clone(valid), maps.Clone(valid), maps.Clone(valid)
+					wrongRefund["refund_id"], wrongRefund["status"] = "other-refund", succeeded
+					wrongPayment["payment_id"], wrongPayment["status"] = "other-payment", succeeded
+					wrongTotal["items"], wrongTotal["status"] = []map[string]any{
+						{"description": "Refunded item", "quantity": 2, "amount": receiptAmount{"1725.00", "RUB"}, "vat_code": 1},
+					}, succeeded
+					return page(nil, fields(wrongRefund), fields(wrongPayment), fields(wrongTotal), fields(valid)), nil
 				}
 				router := make(tickRouter)
 				RegisterPoller(router, f.Service)
@@ -96,7 +105,7 @@ func TestRefundPollerStatusAndLateReceipt(t *testing.T) {
 }
 
 func TestRefundRecoveryMatchesIdentityAmountDescriptionAndTime(t *testing.T) {
-	for _, variant := range []string{"unknown", "interrupted", "legacy", "ambiguous", "outside window", "repeated cursor"} {
+	for _, variant := range []string{"unknown", "interrupted", "legacy", "ambiguous", "outside window", "repeated cursor", "minute precision", "no offset"} {
 		t.Run(variant, func(t *testing.T) {
 			f := setup(t)
 			id := f.submit(t, 20)
@@ -136,8 +145,15 @@ func TestRefundRecoveryMatchesIdentityAmountDescriptionAndTime(t *testing.T) {
 			if variant == "outside window" {
 				sentAt = sentAt.Add(-time.Second)
 			}
+			stamp := isoDateTime(sentAt)
+			if variant == "minute precision" {
+				stamp = operation.CreatedAt.In(time.FixedZone("MSK", 3*60*60)).Format("2006-01-02T15:04-07:00")
+			}
+			if variant == "no offset" {
+				stamp = operation.CreatedAt.Format("2006-01-02T15:04")
+			}
 			match := withFields(providerRefund("r1", f.payment.PaymentID, succeeded, 517500), map[string]any{
-				"created_at": isoDateTime(sentAt), "description": description,
+				"created_at": stamp, "description": description,
 			})
 			var listCalls []ListFilter
 			f.provider.refunds = func(order int64, filter ListFilter) (Fields, error) {
@@ -174,7 +190,7 @@ func TestRefundRecoveryMatchesIdentityAmountDescriptionAndTime(t *testing.T) {
 			}
 			saved := f.db.refunds[1]
 			manual := f.notices("refund_manual")
-			if variant == "ambiguous" || variant == "outside window" || variant == "repeated cursor" {
+			if variant == "ambiguous" || variant == "outside window" || variant == "repeated cursor" || variant == "no offset" {
 				if saved.RefundID != "" || saved.Status != unknown || len(manual) != 1 || manual[0].Recipient != ownerID {
 					t.Fatalf("uncertain recovery attempted to link: %+v, %+v", saved, manual)
 				}

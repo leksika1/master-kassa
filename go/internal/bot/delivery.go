@@ -107,7 +107,7 @@ func (d *Delivery) Tick(ctx context.Context) error {
 			var delay RetryAfter
 			switch {
 			case errors.As(err, &delay):
-			case errors.Is(err, errRejected):
+			case errors.Is(err, errRejected), errors.Is(err, errNotSent):
 				delay = RetryAfter(time.Minute)
 			default:
 				slog.Warn("notification_outcome_unknown", "id", n.ID, "type", fmt.Sprintf("%T", err))
@@ -189,7 +189,7 @@ func (d *Delivery) parts(n notification) ([]deliveryPart, error) {
 		if err = json.Unmarshal(raw, &data); err != nil {
 			return nil, err
 		}
-		messages, _ := claims.RenderNotification(claims.Notification{Kind: n.Kind, Data: data})
+		messages, _ := claims.RenderNotification(claims.Notification{OrderID: int64(n.Order), Kind: n.Kind, Data: data})
 		parts := make([]deliveryPart, 0, len(messages))
 		for _, m := range messages {
 			parts = append(parts, deliveryPart{m.Text, claimMarkup(m.Keyboard)})

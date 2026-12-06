@@ -117,7 +117,11 @@ func (g extraGuard) CreatePayment(ctx context.Context, c extrawork.Charge) (*ext
 	if err != nil || result == nil {
 		return nil, err
 	}
-	return &extrawork.PaymentResult{Status: mcp.Text(result, "status")}, nil
+	status, err := mcp.PaymentStatus(result)
+	if err != nil {
+		return nil, err
+	}
+	return &extrawork.PaymentResult{Status: status}, nil
 }
 
 type extraWorker struct{ r *Runtime }
@@ -414,7 +418,7 @@ func (m ownerMessenger) SendMessage(ctx context.Context, chat int64, text string
 	if errors.As(err, &delay) {
 		return &ownerqa.DigestRejected{RetryAfter: time.Duration(delay)}
 	}
-	if errors.Is(err, errRejected) {
+	if errors.Is(err, errRejected) || errors.Is(err, errNotSent) {
 		return &ownerqa.DigestRejected{}
 	}
 	return err

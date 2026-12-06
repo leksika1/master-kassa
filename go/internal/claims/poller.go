@@ -8,6 +8,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/leksika1/master-kassa/go/internal/db"
+	"github.com/leksika1/master-kassa/go/internal/mcp"
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -58,7 +62,7 @@ func (s *Service) pollRefund(ctx context.Context, observed RefundOp) error {
 	if err != nil || field[string](result, "id") != observed.RefundID || amount != observed.Amount {
 		return errProvider
 	}
-	receipt, err := s.findRefundReceipt(ctx, observed.OrderID, observed.RefundID)
+	receipt, err := s.findRefundReceipt(ctx, observed, field[string](result, "payment_id"))
 	if err != nil {
 		slog.WarnContext(ctx, "refund_receipt_unavailable", "operation_id", observed.ID)
 	}
@@ -109,12 +113,13 @@ func (s *Service) applyRefund(ctx context.Context, observed RefundOp, result, re
 	})
 }
 
-func (s *Service) findRefundReceipt(ctx context.Context, orderID int64, refundID string) (Fields, error) {
-	filter := ListFilter{RefundID: refundID, Limit: 100}
+func (s *Service) findRefundReceipt(ctx context.Context, refund RefundOp, paymentID string) (Fields, error) {
+	filter := ListFilter{RefundID: refund.RefundID, Limit: 100}
+	expected := decimal.New(int64(refund.Amount), -2)
 	seen := make(map[string]bool)
 	matches := make(map[string]Fields)
 	for {
-		data, err := s.mcp.ListReceipts(ctx, orderID, filter)
+		data, err := s.mcp.ListReceipts(ctx, refund.OrderID, filter)
 		if err != nil {
 			return nil, err
 		}
@@ -124,8 +129,18 @@ func (s *Service) findRefundReceipt(ctx context.Context, orderID int64, refundID
 		}
 		for _, row := range rows {
 			status := field[string](row, "status")
-			if matches[status] == nil && field[string](row, "type") == "refund" &&
-				field[string](row, "refund_id") == refundID && refundStatus(status) {
+			if matches[status] != nil || field[string](row, "type") != "refund" {
+				continue
+			}
+			receipt := make(mcp.Object, len(row))
+			for name, raw := range row {
+				var value any
+				if err := db.Decode(raw, &value); err != nil {
+					return nil, errProvider
+				}
+				receipt[name] = value
+			}
+			if mcp.ReceiptMatches(receipt, paymentID, refund.RefundID, expected) {
 				matches[status] = row
 			}
 		}
@@ -311,7 +326,7 @@ func (s *Service) findRefund(ctx context.Context, operation RefundOp, paymentID,
 			if amount != operation.Amount {
 				continue
 			}
-			at, err := providerTime(field[string](row, "created_at"))
+			at, err := mcp.ParseProviderTime(field[string](row, "created_at"))
 			if err != nil {
 				return nil, nil
 			}
@@ -340,18 +355,6 @@ func (s *Service) findRefund(ctx context.Context, operation RefundOp, paymentID,
 		seen[*next], filter.Cursor = true, *next
 	}
 	return nil, nil
-}
-
-func providerTime(value string) (time.Time, error) {
-	// YooKassa uses ISO 8601 with an explicit offset. Python also accepts a
-	// space separator and basic offsets from older stored provider responses.
-	if len(value) > 10 && value[10] == ' ' {
-		value = value[:10] + "T" + value[11:]
-	}
-	if stamp, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return stamp, nil
-	}
-	return time.Parse("2006-01-02T15:04:05Z0700", value)
 }
 
 func providerCheckoutURL(row Fields) string {

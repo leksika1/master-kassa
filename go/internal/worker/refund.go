@@ -49,7 +49,7 @@ func (p *Poller) refund(ctx context.Context, observed db.Operation) error {
 	if err != nil || amountErr != nil || result["id"] != observed.RefundID || !amount.Equal(observed.Amount) {
 		return mcp.ErrResponse
 	}
-	receipt, err := p.receipt(ctx, observed.OrderID, "refund", observed.RefundID)
+	receipt, err := p.receipt(ctx, observed, mcp.Text(result, "payment_id"), observed.RefundID)
 	if err != nil {
 		slog.Warn("refund_receipt_unavailable", "operation_id", observed.ID)
 	}
@@ -230,8 +230,8 @@ func (p *Poller) findRefund(ctx context.Context, op db.Operation, paymentID, des
 			if !amount.Equal(op.Amount) {
 				continue
 			}
-			sent := providerTime(row["created_at"])
-			if sent == nil {
+			sent, err := mcp.ParseProviderTime(mcp.Text(row, "created_at"))
+			if err != nil {
 				return nil, time.Time{}, nil
 			}
 			if sent.Before(start) || sent.After(end) {
@@ -241,7 +241,7 @@ func (p *Poller) findRefund(ctx context.Context, op db.Operation, paymentID, des
 			if err != nil || match != nil && match["id"] != result["id"] {
 				return nil, time.Time{}, nil
 			}
-			match, sentAt = result, *sent
+			match, sentAt = result, sent
 		}
 		cursor := mcp.Text(page, "next_cursor")
 		if cursor == "" {

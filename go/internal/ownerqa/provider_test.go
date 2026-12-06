@@ -27,7 +27,7 @@ func TestProviderScopeAndPagination(t *testing.T) {
 				requests = append(requests, f)
 				owned := map[string]any{"id": tc.id, "status": tc.status, "type": "payment", "payment_id": "p-diagnostic",
 					"created_at": "2026-12-04T12:00:00+00:00", "amount": map[string]any{"value": "1500.00", "currency": "RUB"},
-					"customer": "PRIVATE_PHONE", "payment_method": "PRIVATE_CARD"}
+					"customer": "PRIVATE_PHONE", "payment_method": "PRIVATE_CARD", "description": "PRIVATE_DESCRIPTION"}
 				if f[tc.cursor] == nil {
 					// The unrelated item is rejected before any date, status or amount is inspected.
 					return Page{Items: []map[string]any{{"id": "foreign", "type": "payment",
@@ -48,7 +48,7 @@ func TestProviderScopeAndPagination(t *testing.T) {
 			check(t, err)
 			payload, err := encodePayload(got.data)
 			check(t, err)
-			if got.data["count"] != 1 || strings.Contains(payload, "PRIVATE") {
+			if got.data["count"] != 1 || strings.Contains(payload, "PRIVATE") || strings.Contains(got.text, "PRIVATE") {
 				t.Fatal(got)
 			}
 			first := map[string]any{"limit": 100, "status": tc.status,
@@ -110,7 +110,7 @@ func TestProviderObjectReadChecksTenantAndIdentity(t *testing.T) {
 		r, err := p.moneyObject(t.Context(), tc.kind, tc.id)
 		check(t, err)
 		if !reflect.DeepEqual(r.data, map[string]any{
-			"id": tc.id, "order_id": int64(1), "status": "succeeded", "amount_rub": "1500.00", "description": "Замена фильтра",
+			"id": tc.id, "order_id": int64(1), "status": "succeeded", "amount_rub": "1500.00",
 		}) {
 			t.Fatal(r)
 		}

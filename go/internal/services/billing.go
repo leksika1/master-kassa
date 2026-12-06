@@ -418,7 +418,10 @@ func (b *Billing) issue(ctx context.Context, id int, purpose string, approval in
 	if err != nil {
 		return nil, err
 	}
-	status, _ := mcp.Status(result)
+	status, _ := mcp.PaymentStatus(result)
+	if mode == "invoice" {
+		status, _ = mcp.InvoiceStatus(result)
+	}
 	if status != domain.Pending {
 		return result, nil
 	}
