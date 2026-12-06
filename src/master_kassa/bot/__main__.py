@@ -45,6 +45,7 @@ class Runtime:
     fake: FakeYooKassaMCP | None
     poller: Poller | None = None
     claims: Claims | None = None
+    delivery: Delivery | None = None
 
 
 async def errors(event: ErrorEvent):
@@ -96,6 +97,7 @@ async def build_runtime(settings, sessions, catalog, transport, chat, stt, bot, 
     runtime.poller = ExtraWorkPoller(dp["extra"], business.id, claims=runtime.claims, interval=settings.poll_seconds,
                                      reminder_hours=settings.reminder_hours)
     delivery = Delivery(sessions, business.id, bot, fake=fake is not None)
+    runtime.delivery = delivery
     return runtime, dp, delivery
 
 

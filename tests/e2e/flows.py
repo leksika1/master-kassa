@@ -66,8 +66,9 @@ async def diagnose(bot, order):
     call = await bot.mcp.wait_call("create_payment", after=calls)
     check_receipt(call, "1800.00")
     assert call.arguments["save_payment_method"] == "optional"
-    message = await bot.tg.wait_message(order.client, contains="К оплате за диагностика", after=after)
-    assert call.result["id"] in message["text"]
+    message = await bot.tg.wait_message(order.client, button="Оплатить диагностику — 1 800 ₽", after=after)
+    assert any(button.get("url") == call.result["confirmation_url"] for button in bot.tg.buttons(message))
+    assert message["message_id"] == order.welcome["message_id"]
     return call, message
 
 
@@ -105,7 +106,7 @@ async def in_progress(bot, *, save_card=False, two_lines=False, limit=None):
     order = await new_order(bot)
     diagnostics, link = await diagnose(bot, order)
     if limit:
-        await click(bot, order.client, limit, link, contains=f"Лимит {limit} сохранён")
+        await click(bot, order.client, limit, link, contains=f"Лимит допработ: {limit}")
     _, ready, _ = await settle(bot, diagnostics, client=order.client, save_card=save_card)
     working = await begin(bot, await draft(bot, ready, two_lines=two_lines))
     return order, working, diagnostics

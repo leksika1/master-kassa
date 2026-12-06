@@ -4,7 +4,9 @@ from hashlib import sha256
 from sqlalchemy import func, select
 
 from master_kassa.db.models import Approval, Client, ClientLimit, EstimateLine, PaymentOp, SavedPaymentMethod, now
-from master_kassa.db.repositories import approval_for_event, contact_of, locked_order, notify, order_lines, snapshot
+from master_kassa.db.repositories import (
+    approval_for_event, contact_of, locked_order, notify, order_lines, queue_order_card, snapshot,
+)
 from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.money import MAX_AMOUNT, rub
 from master_kassa.domain.receipt import receipt_for
@@ -182,6 +184,7 @@ class Billing:
                 order.status, order.done_at = OrderStatus.DONE, now()
                 for row in lines:
                     row.status = LineStatus.DONE
+                await queue_order_card(session, order.id, None, existing_only=True)
             if await self._active(session, order, Purpose.FINAL):
                 return None
             client = await session.get(Client, order.client_id)

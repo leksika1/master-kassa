@@ -13,7 +13,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
 from sqlalchemy import select
 
@@ -131,6 +131,7 @@ class LocalTelegram(BaseSession):
         super().__init__()
         self.ids = count(1000)
         self.messages = []
+        self.history = {}
 
     async def close(self):
         pass
@@ -138,6 +139,15 @@ class LocalTelegram(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         if isinstance(method, AnswerCallbackQuery):
             return True
+        if isinstance(method, (EditMessageText, EditMessageReplyMarkup)):
+            key = (method.chat_id, method.message_id)
+            data = {"reply_markup": method.reply_markup}
+            if isinstance(method, EditMessageText):
+                data["text"] = method.text
+            message = self.history[key].model_copy(update=data)
+            self.history[key] = message
+            self.messages.append(message)
+            return message
         assert isinstance(method, SendMessage)
         message = Message(
             message_id=next(self.ids), date=datetime.now(UTC), chat=Chat(id=method.chat_id, type="private"),
@@ -146,6 +156,7 @@ class LocalTelegram(BaseSession):
             reply_markup=method.reply_markup if isinstance(method.reply_markup, InlineKeyboardMarkup) else None,
         )
         self.messages.append(message)
+        self.history[method.chat_id, message.message_id] = message
         return message
 
     async def stream_content(self, *args, **kwargs):
@@ -319,7 +330,7 @@ async def test_text_without_feature_dialog_reaches_core(app):
     await app.message(CLIENT, f"/start {order.order_token}")
     await app.press(app.telegram.messages[-1], "lim", arg="0.custom")
     await app.message(CLIENT, "2500", reply_to=app.telegram.messages[-1])
-    assert "Лимит 2 500 ₽ сохранён" in app.telegram.messages[-1].text
+    assert "Лимит допработ: 2 500 ₽" in app.telegram.messages[-1].text
     assert not app.chat.tool_rounds and not app.chat.completions
 
 
@@ -374,7 +385,7 @@ async def test_limit_prompt_does_not_intercept_extra_work_or_complaints(app, for
     choices = app.telegram.messages[-1]
     assert "По какому заказу" in choices.text
     await app.message(CLIENT, "2500", reply_to=prompt)
-    assert "Лимит 2 500 ₽ сохранён" in app.telegram.messages[-1].text
+    assert "Лимит допработ: 2 500 ₽" in app.telegram.messages[-1].text
     callback = CallbackQuery(
         id="claim-choice", from_user=User(id=CLIENT, is_bot=False, first_name="Клиент"),
         chat_instance=str(CLIENT), message=choices,
@@ -465,7 +476,7 @@ async def test_notification_accepted_before_lost_response_is_not_resent(app, mon
     await restarted.tick()
     assert len(app.telegram.messages) == 1
     async with sessions() as session:
-        notice = await session.scalar(select(Notification))
+        notice = await session.scalar(select(Notification).where(Notification.kind == "order_card"))
     assert notice.delivered_at is None and notice.delivery_uncertain_at is not None
 
 

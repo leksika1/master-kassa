@@ -168,8 +168,8 @@ class Telegram:
         return self.error(404)
 
     @staticmethod
-    def error(status, retry_after=None):
-        data = {"ok": False, "error_code": status, "description": "Telegram fixture error"}
+    def error(status, retry_after=None, description="Telegram fixture error"):
+        data = {"ok": False, "error_code": status, "description": description}
         if retry_after is not None:
             data["parameters"] = {"retry_after": retry_after}
         return web.json_response(data, status=status)
@@ -207,7 +207,7 @@ class Telegram:
             assert set(data) <= METHODS[method], f"Unknown {method} parameters {set(data) - METHODS[method]}"
             self.validate(method, data)
             call = Call(method, data)
-            for index, (fault_method, predicate, status, retry_after) in enumerate(self.faults):
+            for index, (fault_method, predicate, status, retry_after, description) in enumerate(self.faults):
                 if method == fault_method and predicate(data):
                     self.faults.pop(index)
                     call.status = status
@@ -216,7 +216,7 @@ class Telegram:
                         await self.respond(method, data)
                         request.transport.abort()
                         return web.Response()
-                    return self.error(status, retry_after)
+                    return self.error(status, retry_after, description)
             self.calls.append(call)
             result = await self.respond(method, data)
             return web.json_response({"ok": True, "result": result})
@@ -275,7 +275,7 @@ class Telegram:
             else:
                 message = self.message(actor, PROFILE)
             for field in ("text", "caption", "reply_markup"):
-                if field in data:
+                if field in data and (field != "reply_markup" or "inline_keyboard" in data[field]):
                     message[field] = data[field]
             if method == "sendPhoto":
                 message["photo"] = [{"file_id": "e2e-photo", "file_unique_id": "e2e-photo-unique",
@@ -338,8 +338,9 @@ class Telegram:
         assert len(buttons) == 1, f"Expected exactly one button {button_text!r}"
         return self.callback(actor, message, buttons[0]["callback_data"])
 
-    def fail_once(self, method, status, *, where=lambda data: True, retry_after=None):
-        self.faults.append((method, where, status, retry_after))
+    def fail_once(self, method, status, *, where=lambda data: True, retry_after=None,
+                  description="Telegram fixture error"):
+        self.faults.append((method, where, status, retry_after, description))
 
     def lose_send_response(self, *, where):
         self.fail_once("sendMessage", 0, where=where)

@@ -18,12 +18,14 @@ def keyboard(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(row) for row in rows])
 
 
-def limit_keyboard(order_id: int, version: int = 0):
+def limit_keyboard(order_id: int, version: int = 0, *, selected: str | None = None):
+    def choice(label, value):
+        return button(("✓ " if value == selected else "") + label, "lim", order_id, f"{version}.{value}")
+
     return keyboard(
-        [button(f"{amount:,} ₽".replace(",", " "), "lim", order_id, f"{version}.{amount}")
-         for amount in (1000, 3000, 5000)],
-        [button("Своя сумма", "lim", order_id, f"{version}.custom")],
-        [button("Спрашивать каждый раз", "lim", order_id, f"{version}.0")],
+        [choice(f"{amount:,} ₽".replace(",", " "), str(amount)) for amount in (1000, 3000, 5000)],
+        [choice("Своя сумма", "custom")],
+        [choice("Спрашивать каждый раз", "0")],
     )
 
 
