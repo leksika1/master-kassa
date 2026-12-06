@@ -3,6 +3,7 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,8 +29,13 @@ async def connect(url):
 
 
 def run(command, folder, **kwargs):
-    return subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=45, **kwargs)
+    # Output goes to a file, not a pipe: on Windows the server started by
+    # "pg_ctl start" inherits pipe handles and run() would never see EOF.
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as output:
+        result = subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=output,
+                                stderr=subprocess.STDOUT, timeout=45, **kwargs)
+        output.seek(0)
+        return subprocess.CompletedProcess(result.args, result.returncode, output.read(), "")
 
 
 async def ready(url, process):
@@ -64,7 +70,7 @@ async def local_cluster(folder):
     process = None
     log = folder / "server.log"
     if start.returncode:
-        if os.name != "nt" or "restricted token" not in start.stderr:
+        if os.name != "nt" or "restricted token" not in start.stdout:
             pytest.fail(f"pg_ctl failed: {start.stdout}{start.stderr}\n{log.read_text(errors='replace') if log.exists() else ''}")
         # Restricted Windows accounts can launch postgres directly even when pg_ctl cannot create a token.
         with log.open("ab") as output:

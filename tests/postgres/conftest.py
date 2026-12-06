@@ -16,10 +16,16 @@ POSTGRES_BIN = Path("C:/Program Files/PostgreSQL/17/bin")
 
 
 def postgres_command(executable, *args, cwd):
-    subprocess.run(
-        [str(executable), *args], cwd=cwd, capture_output=True, text=True,
-        errors="replace", timeout=45, check=True,
-    )
+    # Output goes to a file, not a pipe: on Windows the server started by
+    # "pg_ctl start" inherits pipe handles and run() would never see EOF.
+    with (cwd / "command.log").open("w+", encoding="utf-8", errors="replace") as output:
+        result = subprocess.run(
+            [str(executable), *args], cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT, timeout=45,
+        )
+        output.seek(0)
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, result.args, stderr=output.read())
 
 
 @pytest.fixture(scope="session")
