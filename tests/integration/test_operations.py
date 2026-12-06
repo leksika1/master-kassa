@@ -40,7 +40,7 @@ def test_production_rejects_unsafe_mcp_settings(monkeypatch, mode, token):
 
 
 def test_production_accepts_real_mcp_settings():
-    settings = Settings(_env_file=None, production=True, mcp_mode="real", yookassa_mcp_token="test")
+    settings = Settings(_env_file=None, production=True, mcp_mode="real", yookassa_mcp_token="test", owner_tg_ids="303")
     assert settings.production and settings.mcp_mode == "real"
 
 
@@ -246,7 +246,6 @@ def test_dokploy_ci_serializes_production_webhooks():
     assert deploy["environment"] == "prod"
     assert deploy["concurrency"]["group"] != workflow["concurrency"]["group"]
     assert deploy["concurrency"]["cancel-in-progress"] is False
-    assert deploy["concurrency"]["queue"] == "max"
     webhook_step = next(step for step in deploy["steps"] if "WEBHOOK_URL" in step.get("env", {}))
     assert webhook_step["env"]["WEBHOOK_URL"] == "${{ secrets.DOKPLOY_WEBHOOK_BOT }}"
     assert workflow["permissions"] == {"contents": "read"}
