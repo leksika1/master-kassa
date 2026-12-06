@@ -3,9 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import (
-    TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter, TelegramUnauthorizedError,
-)
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, Filter, StateFilter
 from aiogram.types import Message
 
@@ -18,6 +16,8 @@ from master_kassa.services.digest import DigestRejected, DigestSchedule
 from master_kassa.services.orders import FlowError
 from master_kassa.services.owner_mcp import OwnerMCP
 from master_kassa.services.owner_qa import OwnerQA
+
+from .session import REJECTED_REQUEST_ERRORS
 
 def register_owner_qa(dp: Dispatcher, analytics: Analytics, guard: RulesGuard, chat: ToolChat | None) -> None:
     provider = OwnerMCP(analytics.sessions, analytics.business_id, guard)
@@ -34,7 +34,7 @@ def start_owner_digest(settings: Settings, analytics: Analytics, bot: Bot) -> as
             return await bot.send_message(recipient, text)
         except TelegramRetryAfter as exc:
             raise DigestRejected(exc.retry_after) from None
-        except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramUnauthorizedError):
+        except REJECTED_REQUEST_ERRORS:
             raise DigestRejected() from None
 
     schedule = DigestSchedule(analytics, send, settings.owner_digest_time)

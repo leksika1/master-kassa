@@ -1,11 +1,12 @@
 import logging
+from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from master_kassa.bot.texts import money
-from master_kassa.db.models import Approval, PaymentOp, WorkOrder
+from master_kassa.db.models import Approval, PaymentOp, WorkOrder, now
 from master_kassa.db.repositories import approval_for_event, notify, snapshot
-from master_kassa.domain.states import ConsentType, OrderStatus, Purpose
+from master_kassa.domain.states import ConsentType, OperationStatus, OrderStatus, Purpose
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.extra_limit import RESERVATION_PREFIX
 from master_kassa.rules.guard import RulesGuard
@@ -15,6 +16,7 @@ from .extra_work import DRAFT, audit, items_text, status, tell
 from .orders import FlowError
 
 logger = logging.getLogger(__name__)
+NOT_SENT_RETRY_DELAY = timedelta(minutes=1)
 
 
 class ExtraWorkGuard(RulesGuard):
@@ -41,7 +43,8 @@ class ExtraWorkPoller(Poller):
         return (*super()._tick_handlers(), ("extra_payments", self.recover_extra_payments))
 
     async def recover_extra_payments(self):
-        # A recorded completion or fallback can survive a restart before the payment is reserved.
+        # A recorded completion can survive a restart or a confirmed pre-send failure.
+        retry_before = now() - NOT_SENT_RETRY_DELAY
         async with self.sessions() as session:
             drafts = (await session.execute(select(Approval.work_order_id, Approval.id).join(WorkOrder).where(
                 WorkOrder.business_id == self.business_id, WorkOrder.status != OrderStatus.CLOSED,
@@ -49,6 +52,7 @@ class ExtraWorkPoller(Poller):
                 ~select(PaymentOp.id).where(
                     PaymentOp.work_order_id == Approval.work_order_id, PaymentOp.purpose == Purpose.EXTRA,
                     PaymentOp.approval_id == Approval.details["consent_id"].as_integer(),
+                    or_(PaymentOp.status != OperationStatus.NOT_SENT, PaymentOp.created_at > retry_before),
                 ).exists(),
             ))).all()
         for order_id, draft_id in drafts:

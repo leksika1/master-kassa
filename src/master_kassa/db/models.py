@@ -195,3 +195,5 @@ class Notification(Base):
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, default=now)
     delivered_at: Mapped[datetime | None] = mapped_column(TIMESTAMP, index=True)
     next_attempt_at: Mapped[datetime] = mapped_column(TIMESTAMP, default=now)
+    delivery_uncertain_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    delivered_parts: Mapped[int] = mapped_column(default=0, server_default="0")

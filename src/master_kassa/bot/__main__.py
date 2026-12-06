@@ -29,7 +29,7 @@ from master_kassa.workers.poller import Poller
 
 from . import claims, client, extra_work, master, owner, owner_qa
 from .notifications import Delivery
-from .session import ProxiedTelegramSession
+from .session import ProxiedTelegramSession, TelegramSession
 
 logger = logging.getLogger(__name__)
 
@@ -108,13 +108,13 @@ def load_settings() -> Settings:
         return Settings()
     except ValidationError as exc:
         for error in exc.errors(include_input=False, include_context=False, include_url=False):
-            if error["loc"] in {("telegram_proxy",), ("llm_proxy",)}:
+            if error["loc"] in {("telegram_proxy",), ("llm_proxy",), ("owner_tg_ids",)}:
                 raise SystemExit(f"{error['loc'][0].upper()}: {error['msg']}") from None
         raise
 
 
 def build_bot(settings: Settings) -> Bot:
-    session = ProxiedTelegramSession(settings.telegram_proxy) if settings.telegram_proxy else None
+    session = ProxiedTelegramSession(settings.telegram_proxy) if settings.telegram_proxy else TelegramSession()
     return Bot(settings.telegram_bot_token.get_secret_value(), session=session)
 
 

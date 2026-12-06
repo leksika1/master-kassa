@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,14 +11,27 @@ from master_kassa.bot.claims import ClaimAction, claim_text_available
 from master_kassa.bot.notifications import Delivery, render
 from master_kassa.db.models import Approval, Notification, PaymentOp, RefundOp, WorkOrder, now, utc
 from master_kassa.domain.money import amount_json
+from master_kassa.domain.states import Purpose
 from master_kassa.llm.claim_tools import ClaimTools
 from master_kassa.llm.investigation import Investigation
 from master_kassa.mcp.types import MCPError
 from master_kassa.rules.errors import GuardViolation
+from master_kassa.services.claims import payment_label
 from master_kassa.services.orders import FlowError
 from master_kassa.services.refunds import refund_lines
 
 from .conftest import CLIENT, OWNER, action
+
+
+@pytest.mark.parametrize("paid", [True, False])
+@pytest.mark.parametrize(("hour", "date"), [(20, "2026-12-05"), (22, "2026-12-06")])
+def test_refund_payment_label_uses_moscow_date(paid, hour, date):
+    timestamp = datetime(2026, 12, 5, hour, 30)
+    payment = SimpleNamespace(
+        id=1, purpose=Purpose.DIAGNOSTICS, provider_paid_at=timestamp.replace(tzinfo=UTC) if paid else None,
+        created_at=timestamp - timedelta(days=1) if paid else timestamp,
+    )
+    assert payment_label(payment) == f"№1 · диагностика · {'оплачен' if paid else 'создан'} {date}"
 from .test_claims import proposal, submit
 
 

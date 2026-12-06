@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -20,11 +20,11 @@ class Settings(BaseSettings):
     postgres_password: SecretStr | None = None
     codifier_path: Path = Path("codifiers/auto_service.yaml")
     business_key: str = "demo"
+    mcp_mode: Literal["real", "fake"] = "fake"
     owner_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     master_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     telegram_bot_token: SecretStr | None = None
     telegram_proxy: SecretStr | None = None
-    mcp_mode: Literal["real", "fake"] = "fake"
     yookassa_mcp_token: SecretStr | None = None
     mcp_timeout_seconds: float = Field(default=12, gt=0, le=120)
     mcp_read_attempts: int = Field(default=3, ge=1, le=5)
@@ -87,4 +87,11 @@ class Settings(BaseSettings):
             value = [int(part.strip()) for part in value.split(",") if part.strip()]
         if isinstance(value, list) and any(int(actor) <= 0 for actor in value):
             raise ValueError("Telegram IDs must be positive")
+        return value
+
+    @field_validator("owner_tg_ids")
+    @classmethod
+    def require_owners_in_real_mode(cls, value: list[int], info: ValidationInfo) -> list[int]:
+        if info.data.get("mcp_mode") == "real" and not value:
+            raise ValueError("Укажите хотя бы один Telegram ID владельца при MCP_MODE=real.")
         return value
