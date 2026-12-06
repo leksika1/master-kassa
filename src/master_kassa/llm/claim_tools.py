@@ -163,7 +163,7 @@ class ClaimTools:
         result = await self.guard.get_payment(payment.payment_id, order_id=self.order_id)
         if result["id"] != payment.payment_id or parse_amount(result["amount"]) != payment.amount:
             raise ValueError("Payment mismatch")
-        status = self.guard.status_of(result)
+        status = self.guard.payment_status_of(result)
         dates = {field: timestamp(result[field]).isoformat() for field in ("created_at", "captured_at")
                  if field in result}
         self.payment_reads[ref] = status

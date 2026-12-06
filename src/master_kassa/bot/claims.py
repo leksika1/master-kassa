@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 
 from aiogram import F, Router
@@ -11,15 +12,23 @@ from master_kassa.rules.consent import HumanAction
 from master_kassa.services.claims import DECISIONS, refund_needs_warranty_decision
 from master_kassa.services.orders import FlowError
 
-from .common import action_of
+from .common import action_of, message_action
 from .texts import money
 
 PAGE_SIZE = 8
+COMPLAINT = re.compile(
+    r"\b(?:после\s+ремонта.{0,100}\b(?<!не )(?:стучит|теч[её]т|глохнет|не\s+работает)"
+    r"|(?:стучит|теч[её]т|глохнет|не\s+работает)\s+после\s+ремонта"
+    r"|(?:снова|опять)\s+(?:стучит|теч[её]т|глохнет|не\s+работает)"
+    r"|появил(?:ся|ась)\s+(?:стук|течь)"
+    r"|(?:прошу\s+вернуть|верните\s+деньги))\b", re.IGNORECASE,
+)
 
 
 class ClaimInput(StatesGroup):
     complaint = State()
     order = State()
+    visit_time = State()
 
 
 class ClaimAction(CallbackData, prefix="claim"):
@@ -105,8 +114,10 @@ def _order_buttons(choices, source, page):
     return InlineKeyboardMarkup(inline_keyboard=rows + _navigation("orders", source, 0, page, len(choices)))
 
 
-async def _start(message, state, runtime, complaint, *, explicit=False):
-    choices = await runtime.claims.choices(message.from_user.id, complaint)
+async def _start(message, state, runtime, complaint, *, explicit=False, actor=None, source=None):
+    actor = message.from_user.id if actor is None else actor
+    source = message.message_id if source is None else source
+    choices = await runtime.claims.choices(actor, complaint)
     if not choices:
         if explicit:
             await message.answer("Откройте заказ по ссылке сервиса и отправьте описание проблемы.")
@@ -114,14 +125,14 @@ async def _start(message, state, runtime, complaint, *, explicit=False):
         return UNHANDLED
     await state.update_data(claim_intake=None)
     if len(choices) == 1:
-        await _submit(message, runtime, choices[0][0], message.from_user.id, message.message_id, complaint)
+        await _submit(message, runtime, choices[0][0], actor, source, complaint)
         if await state.get_state() in (ClaimInput.complaint.state, ClaimInput.order.state):
             await state.set_state(None)
         return
     await state.set_state(ClaimInput.order)
-    await state.update_data(claim_intake={"text": complaint, "message_id": message.message_id})
+    await state.update_data(claim_intake={"text": complaint, "message_id": source})
     await message.answer("По какому заказу возникла проблема?",
-                         reply_markup=_order_buttons(choices, message.message_id, 0))
+                         reply_markup=_order_buttons(choices, source, 0))
 
 
 async def _submit(message, runtime, order_id, actor, source, complaint):
@@ -149,10 +160,59 @@ async def _customer_text(message, runtime):
 
 
 async def client_text(message, state, runtime, extra=None):
-    if message.reply_to_message and extra is not None and await extra.has_awaiting_offer(message.from_user.id):
+    if not message.reply_to_message and COMPLAINT.search(message.text):
+        return await _start(message, state, runtime, message.text)
+    if extra is not None and await extra.has_awaiting_offer(message.from_user.id):
         await message.answer("Ответьте на актуальную смету допработ или нажмите в ней кнопку «Написать ответ».")
         return
-    return await _start(message, state, runtime, message.text)
+    if not await runtime.orders.has_client_order(message.from_user.id):
+        return UNHANDLED
+    await state.update_data(claim_confirmation={"text": message.text, "message_id": message.message_id})
+    await message.answer("Хотите сообщить о проблеме с заказом? Подтвердите отправку или используйте /claim.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                             [_button("Отправить претензию", "intake", message.message_id, 0)],
+                         ]))
+
+
+async def confirm_intake(callback, callback_data, state, runtime):
+    actor, source = callback.from_user.id, callback_data.ref
+    pending = (await state.get_data()).get("claim_confirmation")
+    if not pending or pending["message_id"] != source:
+        existing = await runtime.claims.existing_submission(actor, f"msg:{source}")
+        if existing is None:
+            raise FlowError("Запрос устарел. Для претензии отправьте /claim и описание проблемы.")
+        await callback.answer()
+        return await _acknowledge_claim(callback.message, *existing)
+    await callback.answer()
+    await _start(callback.message, state, runtime, pending["text"], explicit=True, actor=actor, source=source)
+    await state.update_data(claim_confirmation=None)
+
+
+def visit_button(claim_id, *, master):
+    label, verb = ("Предложить время", "suggest_visit") if master else ("Запросить время", "visit")
+    return _button(label, verb, claim_id, 0)
+
+
+async def request_visit(callback, callback_data, runtime):
+    await runtime.claims.request_visit(callback_data.ref, callback.from_user.id)
+    await callback.answer()
+    await callback.message.answer("Мастер получил запрос и предложит время здесь.")
+
+
+async def suggest_visit(callback, callback_data, state, runtime):
+    await runtime.claims.suggest_visit(callback_data.ref, callback.from_user.id)
+    await state.set_state(ClaimInput.visit_time)
+    await state.update_data(visit_claim_id=callback_data.ref)
+    await callback.answer()
+    await callback.message.answer("Напишите, когда клиент может приехать на повторный осмотр.")
+
+
+async def visit_time(message, state, runtime):
+    claim_id = (await state.get_data())["visit_claim_id"]
+    await runtime.claims.suggest_visit(claim_id, message.from_user.id, message_action(message, message.text))
+    await state.set_state(None)
+    await state.update_data(visit_claim_id=None)
+    await message.answer("Предложение отправлено клиенту.")
 
 
 async def claim_dialog_text(message, state, runtime):
@@ -292,7 +352,11 @@ def register_claims(dp, *, other_dialog_active=None):
     plain_text = F.text & ~F.text.startswith("/")
     router.message.register(claim_command, Command("claim"))
     router.message.register(claim_dialog_text, StateFilter(ClaimInput.complaint, ClaimInput.order), plain_text)
+    router.message.register(visit_time, ClaimInput.visit_time, plain_text)
     router.message.register(client_text, plain_text, standalone_text, _customer_text)
+    router.callback_query.register(confirm_intake, ClaimAction.filter(F.verb == "intake"))
+    router.callback_query.register(request_visit, ClaimAction.filter(F.verb == "visit"))
+    router.callback_query.register(suggest_visit, ClaimAction.filter(F.verb == "suggest_visit"))
     router.callback_query.register(select_order_in_dialog, ClaimAction.filter(F.verb.in_({"order", "orders"})))
     router.callback_query.register(edit_refund, ClaimAction.filter(F.verb.in_({"edit", "toggle", "lines", "save"})))
     router.callback_query.register(select_refund_payment, ClaimAction.filter(F.verb.in_({"payments", "pay"})))

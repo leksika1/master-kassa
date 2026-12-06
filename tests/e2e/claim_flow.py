@@ -13,7 +13,7 @@ async def paid_order(bot):
     return order, paid, diagnostics.result["id"]
 
 
-def script_investigation(bot, *, indexes=(), prelude=(), warranty_category="labor"):
+def script_investigation(bot, *, indexes=(), prelude=(), warranty_category="labor", redo=False):
     bot.llm.expect(tool_turn(("get_order", {}), ("get_warranty", {}), *prelude))
 
     def relevant_payment(body):
@@ -26,9 +26,11 @@ def script_investigation(bot, *, indexes=(), prelude=(), warranty_category="labo
 
     def proposal(body):
         return {
-            "decision": "refund_partial" if indexes else "refund_full", "payment_ref": relevant_payment(body),
+            "decision": "redo_without_refund" if redo else ("refund_partial" if indexes else "refund_full"),
+            "payment_ref": None if redo else relevant_payment(body),
             "line_indexes": list(indexes), "warranty_category": warranty_category,
-            "owner_text": "Проверены состав платежа и гарантия.", "client_text": "Возвращаем за выбранные работы.",
+            "owner_text": "Проверены состав платежа и гарантия.",
+            "client_text": "Приглашаем на повторный осмотр." if redo else "Возвращаем за выбранные работы.",
         }
 
     bot.llm.expect(inspect)
@@ -41,7 +43,7 @@ async def submit_claim(
 ):
     script_investigation(bot, indexes=indexes, prelude=prelude, warranty_category=warranty_category)
     after = marker(bot)
-    await say(bot, CLIENT, complaint, contains="передана на рассмотрение")
+    await say(bot, CLIENT, f"/claim {complaint}", contains="передана на рассмотрение")
     return await bot.tg.wait_message(OWNER, contains=rendered or f"Клиент: {complaint}", after=after)
 
 

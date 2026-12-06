@@ -12,7 +12,7 @@ from master_kassa.domain.states import OperationStatus, Purpose
 from master_kassa.services.claims import claim_resolution_text
 from master_kassa.services.extra_work import NOTICE
 
-from .claims import proposal_card
+from .claims import proposal_card, visit_button
 from .keyboards import button, keyboard, limit_keyboard
 from .session import REJECTED_REQUEST_ERRORS
 from .texts import ACCEPT_CHECKOUT, START_CONSENT, money
@@ -49,7 +49,10 @@ def _message_parts(event, text):
 
 
 def render(notification, fake: bool):
-    order, data, kind = notification.work_order_id, notification.data, notification.kind
+    return render_notice(notification.work_order_id, notification.kind, notification.data, fake)
+
+
+def render_notice(order, kind, data, fake):
     subject = PURPOSES.get(data.get("purpose"), "заказ")
     prefix = f"Заказ №{order}. "
     price = money(data["amount"]) if "amount" in data else ""
@@ -72,12 +75,19 @@ def render(notification, fake: bool):
     elif kind == "diagnostics_offer":
         text = "Диагностика готова. " + START_CONSENT.format(amount=price)
         markup = keyboard([button(ACCEPT_CHECKOUT, "join", order)])
+    elif kind == "checkout_processing":
+        text = "Проверяем оплату. Откройте заказ позже, чтобы увидеть статус."
     elif kind == "final_offer":
-        text = f"Итого {price}. "
+        paid = [f"{label} — {money(data[key])}" for key, label in (
+            ("diagnostics_paid", "диагностика"), ("extra_paid", "допработы"),
+        ) if Decimal(data.get(key, "0")) > 0]
+        text = f"К оплате за основной ремонт — {price}."
+        if paid:
+            text += "\nУже оплачено: " + ", ".join(paid) + "."
         controls = []
         if data["card"]:
-            text += (f"Списать с карты *{data['last4']}?" if data["last4"]
-                     else "Списать сохранённым способом оплаты?")
+            text += (f"\nСписать с карты *{data['last4']}?" if data["last4"]
+                     else "\nСписать сохранённым способом оплаты?")
             controls.append([button("Подтвердить списание", "card", order, data["card"])])
         controls.append([button("Получить счёт", "invoice", order)])
         markup = keyboard(*controls)
@@ -94,6 +104,10 @@ def render(notification, fake: bool):
                 rows.append([button(label, "retrycard", order, f"{operation}.{data['card']}")])
             rows.append([button("Новый счёт", "retryinv", order, operation)])
             markup = keyboard(*rows)
+    elif kind in {"diagnostics_paid_master", "diagnostics_paid_client"}:
+        text = f"Диагностика оплачена ({price}). Чек регистрируется."
+        if kind == "diagnostics_paid_master":
+            markup = keyboard([button("Подготовить смету", "draft", order)])
     elif kind == "paid_master":
         text = f"Оплачено {price} ({subject}). Чек зарегистрирован."
         if data["purpose"] == Purpose.DIAGNOSTICS:
@@ -122,7 +136,16 @@ def render(notification, fake: bool):
     elif kind == "claim_proposal":
         text, markup = proposal_card(data)
     elif kind == "claim_resolution":
-        text = f"Претензия №{data['claim_id']}. {claim_resolution_text(order, data.get('decision'))}"
+        decision = data.get("decision")
+        text = f"Претензия №{data['claim_id']}. {claim_resolution_text(order, decision)}"
+        if decision == "redo_without_refund":
+            markup = keyboard([visit_button(data["claim_id"], master=False)])
+    elif kind in {"claim_redo_master", "claim_visit_request"}:
+        text = (f"По претензии №{data['claim_id']} согласован повторный осмотр."
+                if kind == "claim_redo_master" else "Клиент просит согласовать время повторного осмотра.")
+        markup = keyboard([visit_button(data["claim_id"], master=True)])
+    elif kind == "claim_visit_time":
+        text = f"Мастер предлагает время повторного осмотра\n{data['time']}"
     elif kind == "refund_status":
         text = f"Возврат {price} выполнен." if data["status"] == "succeeded" else f"Возврат {price} отменён."
         if data.get("claim_id"):

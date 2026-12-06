@@ -9,7 +9,7 @@ pytestmark = pytest.mark.e2e
 async def test_client_chooses_invoice_and_receives_receipt(bot):
     order, working, _ = await in_progress(bot, save_card=True, two_lines=True)
     offer = await finish(bot, order, working)
-    assert "Итого 2 320 ₽" in offer["text"]
+    assert "К оплате за основной ремонт — 2 320 ₽" in offer["text"]
     assert len(bot.mcp.writes) == 1
     call = await invoice(bot, order, offer, amount="2320.00")
     _, paid, receipt = await settle(bot, call, purpose="ремонт")

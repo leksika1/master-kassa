@@ -80,7 +80,8 @@ class MCP:
                     self.errors.append(f"Invalid MCP arguments for {name}")
                     raise ValueError("Invalid tool arguments")
                 if name in self.pages:
-                    call.result = deepcopy(self.pages[name])
+                    page = self.pages[name]
+                    call.result = deepcopy(page(arguments) if callable(page) else page)
                 else:
                     call.result = await self.state.request(name, arguments)
                     if name in WRITE_TOOLS:

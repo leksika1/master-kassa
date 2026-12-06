@@ -36,7 +36,7 @@ PAYMENT_PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL
 def claim_resolution_text(order_id, decision):
     prefix = f"По заказу №{order_id} "
     if decision == "redo_without_refund":
-        return prefix + "владелец предложил повторный осмотр. Свяжитесь с сервисом, чтобы выбрать время."
+        return prefix + "согласован повторный осмотр. Запросите время у мастера."
     if decision == "reject":
         return prefix + "владелец отклонил претензию. За подробностями обратитесь в сервис."
     if decision == "proposal_rejected":
@@ -356,6 +356,22 @@ class Claims:
             RulesGuard._audit(session, "claim_reopen", order.id, True, denial.reason)
             await self._owner_cards(session, order, business, claim)
 
+    @classmethod
+    async def reopen_canceled_refund(cls, session, order, business, claim, approval):
+        if claim is None or claim.type != CLAIM or claim.work_order_id != order.id:
+            return
+        details = claim.details
+        if (details.get("state") != "approved" or details.get("decision") not in REFUNDS
+                or details.get("version") != approval.details.get("version")):
+            return
+        at = now()
+        if approval.valid_until is None or utc(approval.valid_until) > at:
+            approval.valid_until = at
+        claim.details = {**details, "state": "proposed", "version": details["version"] + 1,
+                         "owner_text": "ЮKassa отменила возврат. Проверьте предложение и подтвердите его снова."}
+        RulesGuard._audit(session, "claim_reopen", order.id, True, "provider_refund_canceled")
+        await cls._owner_cards(session, order, business, claim)
+
     async def reject(self, claim_id, version, action):
         async with self.sessions.begin() as session:
             claim, order, _ = await self._owner_claim(session, claim_id, action.actor, version)
@@ -372,3 +388,31 @@ class Claims:
         decision = details["decision"] if accepted else "proposal_rejected"
         await notify(session, order, claim.actor_tg_id, "claim_resolution", str(claim.id),
                      claim_id=claim.id, decision=decision, message=claim_resolution_text(order.id, decision))
+        if decision == "redo_without_refund":
+            await notify(session, order, order.master_tg_id, "claim_redo_master", str(claim.id), claim_id=claim.id)
+
+    async def _redo_claim(self, session, claim_id):
+        claim = await session.get(Approval, claim_id)
+        if (claim is None or claim.type != CLAIM or claim.details.get("state") != "approved"
+                or claim.details.get("decision") != "redo_without_refund"):
+            raise FlowError("Запись на повторный осмотр недоступна.")
+        return claim
+
+    async def request_visit(self, claim_id, actor):
+        async with self.sessions.begin() as session:
+            claim = await self._redo_claim(session, claim_id)
+            order, _ = await self.orders.client_order(session, claim.work_order_id, actor)
+            if claim.actor_tg_id != actor:
+                raise FlowError("Претензия не найдена.")
+            await notify(session, order, order.master_tg_id, "claim_visit_request", str(claim.id), claim_id=claim.id)
+
+    async def suggest_visit(self, claim_id, actor, action=None):
+        async with self.sessions.begin() as session:
+            claim = await self._redo_claim(session, claim_id)
+            order = await self.orders.master_order(session, claim.work_order_id, actor)
+            if action is not None:
+                text = action.text.strip()
+                if not 1 <= len(text) <= 240:
+                    raise FlowError("Укажите дату и время сообщением до 240 символов.")
+                await notify(session, order, claim.actor_tg_id, "claim_visit_time",
+                             f"{claim.id}:{action.event_key}", claim_id=claim.id, time=text)

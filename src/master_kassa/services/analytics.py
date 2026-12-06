@@ -12,6 +12,7 @@ from master_kassa.db.session import Sessions
 from master_kassa.domain.money import rub
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.services.extra_work import DRAFT
+from master_kassa.services.payment_observation import provider_time
 from master_kassa.services.unpaid import find_unpaid
 
 BUSINESS_TIME = timezone(timedelta(hours=3), "MSK")
@@ -150,6 +151,8 @@ class Analytics:
                 if response is None:
                     continue
             recorded_at = (response or linked).created_at
+            if response is not None and decision(response) == "partial":
+                recorded_at = provider_time(response.details.get("confirmed_at")) or recorded_at
             if not start <= utc(recorded_at) < end:
                 continue
             amount = line.total

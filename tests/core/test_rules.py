@@ -105,6 +105,15 @@ async def test_invalid_receipts_rejected_independently(core_db, ready_charge, ca
     assert not core_db.fake.payments
 
 
+async def test_receipt_internet_requires_boolean_true_before_reservation(core_db, ready_charge):
+    receipt = {**ready_charge.receipt, "internet": 1}
+    with pytest.raises(GuardViolation, match="чек"):
+        await core_db.guard.create_payment(replace(ready_charge, receipt=receipt))
+    assert core_db.fake.calls["create_payment"] == 0
+    async with core_db.sessions() as session:
+        assert await session.scalar(select(PaymentOp.id)) is None
+
+
 @pytest.mark.parametrize("change,reason", [
     ("uncompleted", "work"), ("different_amount", "amount"), ("expired", "client"),
     ("foreign_client", "client"), ("different_amount_client", "client"), ("foreign_master", "master"),

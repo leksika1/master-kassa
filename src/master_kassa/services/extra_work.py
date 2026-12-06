@@ -366,7 +366,8 @@ class ExtraWork:
             elif label == "no":
                 status(draft, "payment_declined")
                 await tell(session, order, order.master_tg_id, f"decline:{evidence.id}",
-                           f"Клиент отказался от ссылки на оплату выполненных допработ ({money(draft.amount)}).")
+                           f"Клиент отказался от ссылки на оплату выполненных допработ ({money(draft.amount)}).",
+                           buttons=[("Запросить оплату снова", "x_reoffer", f"{draft.id}.{version}")])
             elif label == "partial_preview":
                 evidence.details = {**evidence.details, "selection": [
                     {"line_id": line_id, "quantity": str(quantity)} for line_id, quantity in selection.items()
@@ -433,7 +434,8 @@ class ExtraWork:
             selection = {item["line_id"]: item["quantity"] for item in evidence.details["selection"]}
             lines = self._selected_lines(rows, selection)
             evidence.details = {**evidence.details, "classification": "partial",
-                                "confirmed_message_id": action.message_id, "confirmed_event_key": action.event_key}
+                                "confirmed_message_id": action.message_id, "confirmed_event_key": action.event_key,
+                                "confirmed_at": now().isoformat()}
             await self._revise(session, order, draft, rows, evidence, lines)
             audit(session, order, "client_partial_confirmed")
             return "partial"
@@ -489,6 +491,30 @@ class ExtraWork:
                    "Отметьте выполнение, когда они будут готовы.",
                    buttons=[("Допработы выполнены", "x_done", str(draft.id))])
 
+    @staticmethod
+    async def declined_payments(session, order):
+        return list(await session.scalars(select(Approval).where(
+            Approval.work_order_id == order.id, Approval.type == DRAFT,
+            Approval.details["state"].as_string() == "payment_declined",
+        ).order_by(Approval.id)))
+
+    async def reoffer_payment(self, order_id, draft_id, version, action):
+        async with self.sessions.begin() as session:
+            order = await self.orders.master_order(session, order_id, action.actor)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if (draft.details["state"] != "payment_declined" or not draft.details.get("done")
+                    or draft.details["offer_version"] != version):
+                raise FlowError("Запрос уже изменился. Откройте актуальную карточку заказа.")
+            if await session.scalar(select(PaymentOp.id).where(
+                PaymentOp.work_order_id == order.id, PaymentOp.purpose == Purpose.EXTRA,
+                PaymentOp.master_approval_id == draft.details["master_id"], PaymentOp.status.in_(NON_CANCELED),
+            ).limit(1)) is not None:
+                raise GuardViolation("active")
+            client = await session.get(Client, order.client_id)
+            await self._offer(session, order, client, draft, await self._rows(session, order, draft), None)
+            audit(session, order, "payment_consent_requested_again")
+
     async def complete(self, order_id, draft_id, action):
         async with self.sessions.begin() as session:
             order = await self.orders.master_order(session, order_id, action.actor)
@@ -543,7 +569,7 @@ class ExtraWork:
                     await self._offer(session, order, client, draft, rows, None)
                     audit(session, order, "card_conditions_changed")
             return None
-        if self.guard.status_of(result) == OperationStatus.PENDING:
+        if self.guard.payment_status_of(result) == OperationStatus.PENDING:
             async with self.sessions.begin() as session:
                 order = await locked_order(session, order_id)
                 operation = await session.scalar(select(PaymentOp).where(

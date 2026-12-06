@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiogram import Bot, Dispatcher
@@ -16,6 +16,8 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
 from sqlalchemy import select
+
+from master_kassa.bot import __main__ as entrypoint
 
 from master_kassa.bot.__main__ import Runtime, build_runtime, start_runtime_tasks
 from master_kassa.bot.claims import ClaimAction
@@ -40,6 +42,23 @@ from master_kassa.services.extra_work import DRAFT
 from master_kassa.stt import LocalWhisper
 
 MASTER, CLIENT, OWNER, VISITOR = 11, 22, 33, 44
+
+
+@pytest.mark.parametrize("interval", ["inf", "1e100", "1e6", "0.00000000001"])
+async def test_invalid_reminder_interval_stops_before_startup(monkeypatch, interval):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:fixture")
+    monkeypatch.setenv("MASTER_TG_IDS", str(MASTER))
+    monkeypatch.setenv("REMINDER_HOURS", interval)
+    connect = Mock(side_effect=AssertionError("Database startup reached with an invalid interval"))
+    monkeypatch.setattr(entrypoint, "connect", connect)
+    with pytest.raises(SystemExit, match="REMINDER_HOURS"):
+        await entrypoint.main()
+    connect.assert_not_called()
+
+
+def test_fractional_reminder_interval_is_accepted(monkeypatch):
+    monkeypatch.setenv("REMINDER_HOURS", "0.5")
+    assert entrypoint.load_settings().reminder_hours == 0.5
 
 
 class SharedChatStub:

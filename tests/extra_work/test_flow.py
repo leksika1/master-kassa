@@ -1,6 +1,6 @@
 from asyncio import gather
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -19,6 +19,7 @@ from master_kassa.llm.parser import EstimateParser
 from master_kassa.mcp.types import MCPError, MCPNotSent
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import Charge
+from master_kassa.services.analytics import Analytics, Period
 from master_kassa.services.extra_work import DRAFT, NOTICE, limit_balance
 from master_kassa.services.orders import FlowError
 
@@ -204,6 +205,31 @@ async def test_partial_reconfirmed_then_question_and_decline_are_auditable(shop)
     assert all(line.status == LineStatus.DECLINED for line in await rows_for(
         shop, EstimateLine, EstimateLine.kind == "extra",
     ))
+
+
+async def test_partial_refusal_is_reported_on_moscow_day_of_confirmation(shop, monkeypatch):
+    order = await shop.start("0", card=False)
+    draft, _ = await shop.propose(order, "помпа; антифриз x 1")
+    rows = await rows_for(shop, EstimateLine, EstimateLine.kind == "extra")
+    coolant = next(row for row in rows if row.code == "COOLANT")
+    shop.llm.responses.append({"label": "partial", "confidence": 0.99,
+                               "selection": [{"line_id": coolant.id, "quantity": 1}]})
+    assert await shop.extra.reply(
+        order.id, draft, 1, shop.action(CLIENT, "Оставьте только антифриз"), reply_to=100,
+    ) == "partial_preview"
+    before = datetime(2026, 12, 5, 20, 59, 50, tzinfo=UTC)
+    after = before + timedelta(seconds=20)
+    [preview] = await rows_for(shop, Approval, Approval.type == ConsentType.CLIENT_EXTRA)
+    async with shop.sessions.begin() as session:
+        (await session.get(Approval, preview.id)).created_at = before
+    monkeypatch.setattr("master_kassa.services.extra_work.now", lambda: after)
+    assert await shop.extra.confirm_selection(order.id, preview.id, shop.action(CLIENT)) == "partial"
+    assert await shop.extra.confirm_selection(order.id, preview.id, shop.action(CLIENT)) == "repeated"
+    analytics = Analytics(shop.sessions, shop.orders.business_id, shop.orders.catalog)
+    old_report = await analytics.extra_work(Period(date(2026, 12, 5), date(2026, 12, 6)), "declined")
+    new_report = await analytics.extra_work(Period(date(2026, 12, 6), date(2026, 12, 7)), "declined")
+    assert (old_report.data["count"], old_report.data["total_rub"]) == (0, 0)
+    assert (new_report.data["count"], new_report.data["total_rub"]) == (1, 4900)
 
 
 async def test_model_cannot_decline_a_question_or_replace_offer_with_wrong_subset(shop):

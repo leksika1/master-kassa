@@ -84,6 +84,12 @@ class Orders:
             raise FlowError("Заказ не найден.")
         return order, client
 
+    async def has_client_order(self, actor: int) -> bool:
+        async with self.sessions() as session:
+            return await session.scalar(select(Client.id).join(WorkOrder).where(
+                WorkOrder.business_id == self.business_id, Client.tg_id == actor,
+            ).limit(1)) is not None
+
     async def create(self, actor: int, name: str, contact: str, asset: str) -> WorkOrder:
         name, asset = name.strip(), asset.strip()
         if not 1 <= len(name) <= 128 or not 1 <= len(asset) <= 500:

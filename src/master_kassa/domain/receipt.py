@@ -56,6 +56,8 @@ class Receipt(ReceiptModel):
 
 
 def check_receipt(data: dict, expected: Decimal) -> None:
+    if not isinstance(data, dict) or data.get("internet") is not True:
+        raise ValueError("Receipt internet must be true")
     receipt = Receipt.model_validate(data)
     total = sum(parse_amount(item.amount.model_dump()) * item.quantity for item in receipt.items)
     if total != expected:

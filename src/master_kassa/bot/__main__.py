@@ -112,7 +112,8 @@ def load_settings() -> Settings:
         return Settings()
     except ValidationError as exc:
         for error in exc.errors(include_input=False, include_context=False, include_url=False):
-            if error["loc"] in {("telegram_proxy",), ("llm_proxy",), ("owner_tg_ids",), ("mcp_mode",), ("production",)}:
+            if error["loc"] in {("telegram_proxy",), ("llm_proxy",), ("owner_tg_ids",), ("mcp_mode",),
+                                ("production",), ("reminder_hours",)}:
                 raise SystemExit(f"{error['loc'][0].upper()}: {error['msg']}") from None
             if not error["loc"]:
                 raise SystemExit(error["msg"]) from None
