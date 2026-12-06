@@ -306,7 +306,11 @@ func (s *Orders) Confirm(ctx context.Context, id, revision int, action rules.Hum
 		if len(rows) == 0 {
 			return FlowError("Добавьте позиции в смету.")
 		}
-		amount := domain.Total(db.Snapshots(rows))
+		lines := db.Snapshots(rows)
+		if err := s.Catalog.CheckDraftQuantities(lines); err != nil {
+			return FlowError(err.Error())
+		}
+		amount := domain.Total(lines)
 		approval, err := insertAction(ctx, q, id, action, domain.MasterEstimate, domain.Final, &amount, nil)
 		if err != nil {
 			return err

@@ -15,10 +15,8 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-func (r *Runtime) start(ctx context.Context, m *Message, token string, state *dialog) error {
-	if state == nil || state.kind != "limit" {
-		delete(r.state, m.Chat.ID)
-	}
+func (r *Runtime) start(ctx context.Context, m *Message, token string) error {
+	delete(r.state, m.Chat.ID)
 	if token == "" {
 		business, err := r.Orders.Business(ctx)
 		if err != nil {
@@ -134,13 +132,13 @@ func (r *Runtime) changeLimit(ctx context.Context, cb *Callback, verb string, or
 		if err != nil {
 			return err
 		}
-		state := r.state[chat]
-		if state == nil || state.prompts == nil {
-			state = &dialog{prompts: map[int64]limitPrompt{}}
-			r.state[chat] = state
+		if r.limitPrompts == nil {
+			r.limitPrompts = make(map[int64]map[int64]limitPrompt)
 		}
-		state.kind = "limit"
-		state.prompts[prompt.ID] = limitPrompt{order: order, version: version}
+		if r.limitPrompts[chat] == nil {
+			r.limitPrompts[chat] = make(map[int64]limitPrompt)
+		}
+		r.limitPrompts[chat][prompt.ID] = limitPrompt{order: order, version: version}
 		return nil
 	}
 	unlimited := verb == "limitok" && value == "unlimited"
@@ -159,16 +157,7 @@ func (r *Runtime) changeLimit(ctx context.Context, cb *Callback, verb string, or
 	if err != nil {
 		return err
 	}
-	if state := r.state[chat]; state != nil {
-		for id, binding := range state.prompts {
-			if binding.order == order {
-				delete(state.prompts, id)
-			}
-		}
-		if len(state.prompts) == 0 && state.kind == "limit" {
-			delete(r.state, chat)
-		}
-	}
+	r.clearLimitPrompts(chat, order)
 	return r.showLimit(ctx, chat, actor, order, reply)
 }
 func limitConfirmation(amount decimal.Decimal, unlimited bool) (string, string) {
@@ -181,15 +170,19 @@ func limitConfirmation(amount decimal.Decimal, unlimited bool) (string, string) 
 	price := money(amount)
 	return "Разрешаю оплату выполненных допработ с сохранённой карты в пределах " + price + ".", "Лимит " + price + " сохранён."
 }
-func (r *Runtime) customLimit(ctx context.Context, m *Message, state *dialog) error {
-	var prompt int64
-	if m.ReplyTo != nil {
-		prompt = m.ReplyTo.ID
+func (r *Runtime) clearLimitPrompts(chat int64, order int) {
+	for id, binding := range r.limitPrompts[chat] {
+		if binding.order == order {
+			delete(r.limitPrompts[chat], id)
+		}
 	}
-	binding, ok := state.prompts[prompt]
-	if !ok {
-		return services.FlowError("Ответьте на сообщение бота с запросом суммы лимита для нужного заказа.")
+	if len(r.limitPrompts[chat]) == 0 {
+		delete(r.limitPrompts, chat)
 	}
+}
+
+func (r *Runtime) customLimit(ctx context.Context, m *Message, binding limitPrompt) error {
+	prompt := m.ReplyTo.ID
 	value := strings.TrimSpace(m.Text)
 	amount, err := decimal.NewFromString(strings.ReplaceAll(value, ",", "."))
 	if !limitMoney.MatchString(value) || err != nil {
@@ -204,9 +197,6 @@ func (r *Runtime) customLimit(ctx context.Context, m *Message, state *dialog) er
 	} else if err != nil {
 		return err
 	}
-	delete(state.prompts, prompt)
-	if len(state.prompts) == 0 {
-		delete(r.state, m.Chat.ID)
-	}
+	r.clearLimitPrompts(m.Chat.ID, binding.order)
 	return r.showLimit(ctx, m.Chat.ID, m.From.ID, binding.order, reply)
 }

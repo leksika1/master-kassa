@@ -77,22 +77,8 @@ func (c Client) ToolTurn(ctx context.Context, messages, tools any) (*string, []j
 	if err = decoder.Decode(&transcript); err != nil {
 		return nil, nil, err
 	}
-	for _, msg := range transcript {
-		if content, ok := msg["content"].(string); ok {
-			if msg["role"] == "tool" {
-				msg["content"] = c.cleanJSON(content)
-			} else {
-				msg["content"] = c.clean(content)
-			}
-		}
-		calls, _ := msg["tool_calls"].([]any)
-		for _, value := range calls {
-			call, _ := value.(map[string]any)
-			function, _ := call["function"].(map[string]any)
-			if arguments, ok := function["arguments"].(string); ok {
-				function["arguments"] = c.cleanJSON(arguments)
-			}
-		}
+	for _, message := range transcript {
+		c.scrubTranscriptValue(message, false)
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestDeadline)
 	defer cancel()
@@ -100,6 +86,26 @@ func (c Client) ToolTurn(ctx context.Context, messages, tools any) (*string, []j
 		"tools": tools, "tool_choice": "auto", "max_tokens": toolTokens})
 	return reply.Content, reply.Calls, err
 }
+func (c Client) scrubTranscriptValue(value any, structured bool) any {
+	switch v := value.(type) {
+	case string:
+		if structured {
+			return c.cleanJSON(v)
+		}
+		return c.clean(v)
+	case map[string]any:
+		isTool := v["role"] == "tool"
+		for key, child := range v {
+			v[key] = c.scrubTranscriptValue(child, key == "arguments" || (key == "content" && isTool))
+		}
+	case []any:
+		for i, child := range v {
+			v[i] = c.scrubTranscriptValue(child, false)
+		}
+	}
+	return value
+}
+
 func (c Client) chat(ctx context.Context, payload map[string]any) (toolReply, int, []byte, error) {
 	if c.Base == "" {
 		c.Base = DefaultBase

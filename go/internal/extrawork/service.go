@@ -256,6 +256,9 @@ func (s *Service) confirmation(ctx context.Context, tx Tx, orderID, draftID, act
 	if err != nil {
 		return c, err
 	}
+	if err = s.checkDraftQuantities(c.lines); err != nil {
+		return c, err
+	}
 	c.balance, err = s.balance(ctx, tx, c.order, c.client)
 	if err != nil {
 		return c, err

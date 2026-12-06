@@ -20,59 +20,87 @@ import (
 )
 
 type Runtime struct {
-	API      *API
-	BotName  string
-	Orders   *services.Orders
-	Billing  *services.Billing
-	Poller   *worker.Poller
-	Speech   stt.Transcriber
-	Fake     *mcp.Fake
-	state    map[int64]*dialog
-	features *featureRoutes
-	limits   llm.RequestLimits
+	API          *API
+	BotName      string
+	Orders       *services.Orders
+	Billing      *services.Billing
+	Poller       *worker.Poller
+	Speech       stt.Transcriber
+	Fake         *mcp.Fake
+	state        map[int64]*dialog
+	limitPrompts map[int64]map[int64]limitPrompt
+	features     *featureRoutes
+	limits       llm.RequestLimits
 }
 type dialog struct {
 	kind, name, contact string
 	order, revision     int
-	prompts             map[int64]limitPrompt
 }
 type limitPrompt struct{ order, version int }
 
-func (r *Runtime) Run(ctx context.Context) {
-	r.state = map[int64]*dialog{}
-	var offset int64
+const updateDrainTimeout = 15 * time.Second
+
+func (r *Runtime) Run(stopping context.Context) {
+	r.RunWithShutdown(context.WithoutCancel(stopping), stopping)
+}
+
+// RunWithShutdown drains the current update on a graceful stop. Cancellation
+// of ctx (for example after a lost database lock) aborts all processing.
+func (r *Runtime) RunWithShutdown(ctx, stopping context.Context) {
+	r.state = make(map[int64]*dialog)
+	polling, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
+	unlink := context.AfterFunc(stopping, cancelPoll)
+	defer unlink()
+	var offset, confirmed int64
 	backoff := time.Second
-	for ctx.Err() == nil {
-		updates, err := r.API.updates(ctx, offset)
+	for polling.Err() == nil && stopping.Err() == nil {
+		updates, err := r.API.updates(polling, offset)
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			pause := backoff
-			var limited RetryAfter
-			if errors.As(err, &limited) {
-				pause = max(pause, time.Duration(limited))
-			}
-			timer := time.NewTimer(pause)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
+			if !waitTelegramRetry(polling, backoff, err) {
+				break
 			}
 			backoff = min(2*backoff, 5*time.Second)
 			continue
 		}
+		confirmed = offset
 		backoff = time.Second
 		for _, update := range updates {
-			if ctx.Err() != nil {
-				return
+			if polling.Err() != nil || stopping.Err() != nil {
+				break
 			}
-			r.handle(ctx, update)
+			if !r.drainableUpdate(ctx, stopping, update) {
+				break
+			}
 			offset = max(offset, update.ID+1)
 		}
 	}
+	if ctx.Err() == nil && offset != confirmed {
+		ack, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := r.API.acknowledge(ack, offset); err != nil {
+			slog.Warn("telegram_shutdown_ack_failed", "type", fmt.Sprintf("%T", err))
+		}
+	}
 }
+
+func (r *Runtime) drainableUpdate(ctx, stopping context.Context, update Update) bool {
+	handling, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopDrain := context.AfterFunc(stopping, func() {
+		timer := time.NewTimer(updateDrainTimeout)
+		defer timer.Stop()
+		select {
+		case <-handling.Done():
+		case <-timer.C:
+			cancel()
+		}
+	})
+	defer stopDrain()
+	r.handle(handling, update)
+	return handling.Err() == nil
+}
+
 func (r *Runtime) handle(ctx context.Context, update Update) {
 	if cb := update.Callback; cb != nil {
 		if cb.Message == nil || cb.Message.Chat.Type != "private" || cb.From.ID <= 0 {
@@ -198,7 +226,7 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 		name = strings.ToLower(name)
 		switch name {
 		case "/start":
-			return r.start(ctx, m, args, state)
+			return r.start(ctx, m, args)
 		case "/new":
 			return r.newOrder(ctx, m)
 		case "/orders":
@@ -221,6 +249,11 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 		}
 		return nil
 	}
+	if m.ReplyTo != nil && m.Text != "" {
+		if binding, found := r.limitPrompts[m.Chat.ID][m.ReplyTo.ID]; found {
+			return r.customLimit(ctx, m, binding)
+		}
+	}
 	if state == nil {
 		if r.features != nil {
 			return r.features.text(ctx, m)
@@ -228,10 +261,6 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 		return nil
 	}
 	switch state.kind {
-	case "limit":
-		if m.Text != "" {
-			return r.customLimit(ctx, m, state)
-		}
 	case "name", "contact", "asset":
 		if m.Text != "" {
 			return r.intake(ctx, m, state)

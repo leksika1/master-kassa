@@ -169,12 +169,23 @@ func TestPartialRequiresTwoNewApprovalsAndQuestionIsAuditable(t *testing.T) {
 	action := f.act(clientTG, "давайте, но без антифриза")
 	outcome, err := f.s.Reply(f.ctx, OfferRef{1, draft, 1}, action, "", 100)
 	must(t, err)
-	if outcome != partial {
+	if outcome != partialPreview {
 		t.Fatal(outcome)
 	}
 	outcome, err = f.s.Reply(f.ctx, OfferRef{1, draft, 1}, action, "", 100)
 	must(t, err)
 	if outcome != repeated {
+		t.Fatal(outcome)
+	}
+	var previewID int64
+	for _, row := range f.store.data.approvals {
+		if row.EventKey == action.EventKey {
+			previewID = row.ID
+		}
+	}
+	outcome, err = f.s.ConfirmSelection(f.ctx, 1, previewID, f.act(clientTG, "Подтвердить состав"))
+	must(t, err)
+	if outcome != partial {
 		t.Fatal(outcome)
 	}
 	_, err = f.s.Reply(f.ctx, OfferRef{1, draft, 1}, f.act(clientTG, "да"), yes, 0)

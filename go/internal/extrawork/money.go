@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/leksika1/master-kassa/go/internal/domain"
 	"github.com/shopspring/decimal"
 )
 
@@ -20,12 +21,13 @@ func (s *Service) estimate(items []ParsedItem) ([]Line, error) {
 		return nil, FlowError("В смете должно быть от 1 до 100 позиций.")
 	}
 	lines := make([]Line, 0, len(items))
+	totals := make(domain.QuantityTotals)
 	for _, item := range items {
 		entry, ok := s.catalog.Lookup(item.Code)
 		if !ok {
 			return nil, FlowError(fmt.Sprintf("Неизвестный код «%s».", item.Code))
 		}
-		if !s.allowsQuantity(item.Code, item.Quantity) {
+		if !totals.Add(item.Code, item.Quantity, func(q decimal.Decimal) bool { return s.allowsQuantity(item.Code, q) }) {
 			return nil, FlowError(fmt.Sprintf("Недопустимое количество для «%s».", item.Code))
 		}
 		amount := entry.Price.Mul(item.Quantity).Round(2)
@@ -42,6 +44,22 @@ func (s *Service) estimate(items []ParsedItem) ([]Line, error) {
 	return lines, nil
 }
 
+func (s *Service) checkDraftQuantities(lines []Line) error {
+	totals := make(domain.QuantityTotals)
+	for _, line := range lines {
+		item, ok := s.catalog.Lookup(line.Code)
+		if !ok {
+			return FlowError(fmt.Sprintf("Неизвестный код «%s».", line.Code))
+		}
+		if !totals.Add(line.Code, line.Quantity, func(q decimal.Decimal) bool { return s.allowsQuantity(line.Code, q) }) {
+			return FlowError(fmt.Sprintf("Недопустимое количество для «%s».", line.Code))
+		}
+		if line.Unit != item.Unit {
+			return FlowError(fmt.Sprintf("Уточните единицу измерения для «%s».", line.Code))
+		}
+	}
+	return nil
+}
 func (s *Service) allowsQuantity(code string, q decimal.Decimal) bool {
 	if !validQuantity(q) {
 		return false

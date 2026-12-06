@@ -120,14 +120,19 @@ func run(ctx context.Context) error {
 	if err := runner.RegisterFeatures(connect, s, chat); err != nil {
 		return err
 	}
-	runCtx, stop := context.WithCancel(ctx)
-	defer stop()
+	runCtx, abort := context.WithCancel(context.WithoutCancel(ctx))
+	defer abort()
+	workers, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
 	var tasks sync.WaitGroup
-	tasks.Go(func() { poller.Run(runCtx) })
-	tasks.Go(func() { delivery.Run(runCtx) })
-	tasks.Go(func() { runner.Run(runCtx) })
-	err = db.WatchRuntimeLock(runCtx, locked)
-	stop()
+	tasks.Go(func() { poller.Run(workers) })
+	tasks.Go(func() { delivery.Run(workers) })
+	tasks.Go(func() { runner.RunWithShutdown(runCtx, ctx) })
+	err = db.WatchRuntimeLock(workers, locked)
+	cancelWorkers()
+	if ctx.Err() == nil {
+		abort()
+	}
 	tasks.Wait()
 	if ctx.Err() != nil {
 		return nil

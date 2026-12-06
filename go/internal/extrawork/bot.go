@@ -64,7 +64,7 @@ func Register(router Router, service *Service, messenger Messenger, voice VoiceI
 	b := &Bot{service, messenger, voice}
 	router.Command("extra", b.chooseOrder)
 	router.Message(b.handleMessage)
-	router.Callback([]string{"x_new", "x_confirm", "x_done", "x_retry", "x_yes", "x_no", "x_reply", "x_answer"}, b.extraCallback)
+	router.Callback([]string{"x_new", "x_confirm", "x_done", "x_retry", "x_yes", "x_no", "x_reply", "x_answer", "x_subset"}, b.extraCallback)
 	return b
 }
 
@@ -325,6 +325,10 @@ func (b *Bot) extraCallback(ctx context.Context, cb Callback, session *Session) 
 	case "x_retry":
 		_, err = b.service.RetryLink(ctx, cb.OrderID, target, cb.action("Получить новую ссылку на оплату допработ"))
 		prompt = "Запрос новой ссылки принят."
+	case "x_subset":
+		var outcome string
+		outcome, err = b.service.ConfirmSelection(ctx, cb.OrderID, target, cb.action("Подтвердить состав"))
+		prompt = replies[outcome]
 	case "x_answer":
 		err = b.service.CheckQuestion(ctx, cb.OrderID, target, cb.Actor)
 		if err == nil {

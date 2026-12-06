@@ -1,11 +1,12 @@
 package claims
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/leksika1/master-kassa/go/internal/llm"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/leksika1/master-kassa/go/internal/llm"
 )
 
 // Service handles client claims and has no direct provider write access.
@@ -112,51 +115,18 @@ func (s *Service) byMessage(tx Tx, action HumanAction, orderID int64) (*Approval
 	return claim, err
 }
 
-// Submit mirrors Claims.submit. The second transaction serializes intake
-// across all orders in the tenant, even when two order buttons race.
+// Submit saves the claim before making tool calls. The business lock makes
+// deduplication by Telegram message atomic across all orders in the business.
 func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction) (int64, error) {
 	action.Text = strings.TrimSpace(action.Text)
-	if length := utf8.RuneCountInString(action.Text); length < 1 || length > 4000 {
+	if n := utf8.RuneCountInString(action.Text); n < 1 || n > 4000 {
 		return 0, FlowError("Опишите проблему сообщением до 4000 символов.")
 	}
-	var id int64
-	modelText := action.Text
+	var claim Approval
+	var alreadySaved bool
+	var modelText string
+	initial := manualReview()
 	err := s.store.Transaction(ctx, func(tx Tx) error {
-		order, err := s.clientOrder(tx, orderID, action.Actor)
-		if err != nil {
-			return err
-		}
-		modelText = llm.MaskKnown(action.Text, order.ClientName, order.ClientEmail, order.ClientPhone)
-		existing, err := s.byMessage(tx, action, orderID)
-		if err != nil {
-			return err
-		}
-		if existing != nil {
-			id = existing.ID
-			return nil
-		}
-		business, err := mustRow(tx.Business(s.businessID, false))
-		if err == nil && len(business.OwnerIDs) == 0 {
-			return FlowError("Приём претензий пока недоступен. Обратитесь в сервис.")
-		}
-		return err
-	})
-	if err != nil || id != 0 {
-		return id, err
-	}
-	tools := s.newTools(orderID, s.clock.Now())
-	if err := llm.Admit(ctx); err != nil {
-		return 0, err
-	}
-	value, err := s.investigate(ctx, modelText, tools)
-	if err != nil && !errors.Is(err, errInvestigationUnavailable) {
-		return 0, err
-	}
-	details, err := s.proposalDetails(ctx, orderID, value, tools)
-	if err != nil {
-		return 0, err
-	}
-	err = s.store.Transaction(ctx, func(tx Tx) error {
 		business, err := mustRow(tx.Business(s.businessID, true))
 		if err != nil {
 			return err
@@ -170,15 +140,57 @@ func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction)
 			return err
 		}
 		if existing != nil {
-			id = existing.ID
+			claim, alreadySaved = *existing, true
 			return nil
 		}
-		claim, err := recordedApproval(order.ID, action, claimType, nil, s.clock.Now(), details)
+		if len(business.OwnerIDs) == 0 {
+			return FlowError("Приём претензий пока недоступен. Обратитесь в сервис.")
+		}
+		if err = llm.Admit(ctx); err != nil {
+			return err
+		}
+		modelText = llm.MaskKnown(action.Text, order.ClientName, order.ClientEmail, order.ClientPhone)
+		claim, err = recordedApproval(order.ID, action, claimType, nil, s.clock.Now(), initial)
 		if err != nil {
 			return err
 		}
 		claim.ID, err = tx.InsertApproval(claim)
+		return err
+	})
+	if err != nil || alreadySaved {
+		return claim.ID, err
+	}
+
+	tools := s.newTools(orderID, claim.CreatedAt)
+	value, err := s.investigate(ctx, modelText, tools)
+	if ctx.Err() != nil {
+		return claim.ID, ctx.Err()
+	}
+	if err != nil && !errors.Is(err, errInvestigationUnavailable) {
+		return claim.ID, err
+	}
+	details, err := s.proposalDetails(ctx, orderID, value, tools)
+	if err != nil {
+		return claim.ID, err
+	}
+	err = s.store.Transaction(ctx, func(tx Tx) error {
+		order, err := mustRow(tx.Order(orderID, true))
 		if err != nil {
+			return err
+		}
+		saved, err := mustRow(tx.Approval(claim.ID))
+		if err != nil {
+			return err
+		}
+		if !maps.EqualFunc(initial, saved.Details, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+			return nil
+		}
+		business, err := mustRow(tx.Business(order.BusinessID, false))
+		if err != nil {
+			return err
+		}
+		saved.Details = details
+		if err = tx.SaveApproval(*saved); err != nil {
 			return err
 		}
 		ok := field[string](details, "state") == proposed
@@ -186,23 +198,23 @@ func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction)
 		if ok {
 			reason = field[string](details, "decision")
 		}
-		if err := audit(tx, order.ID, "claim_investigation", ok, reason); err != nil {
+		if err = audit(tx, order.ID, "claim_investigation", ok, reason); err != nil {
 			return err
 		}
-		id = claim.ID
-		return ownerCards(tx, *order, *business, claim)
+		return ownerCards(tx, *order, *business, *saved)
 	})
-	if err != nil {
-		return 0, err
-	}
-	return id, nil
+	return claim.ID, err
 }
 
-func (s *Service) proposalDetails(ctx context.Context, orderID int64, value *proposal, tools *claimTools) (Fields, error) {
-	details := fields(map[string]any{
+func manualReview() Fields {
+	return fields(map[string]any{
 		"state": review, "version": 1, "decision": review,
 		"owner_text": "Данных для предложения недостаточно. Проверьте обращение вручную.",
 	})
+}
+
+func (s *Service) proposalDetails(ctx context.Context, orderID int64, value *proposal, tools *claimTools) (Fields, error) {
+	details := manualReview()
 	if value == nil {
 		return details, nil
 	}

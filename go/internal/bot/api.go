@@ -67,8 +67,12 @@ func (a *API) request(ctx context.Context, method, contentType string, body io.R
 		return errTelegram
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 {
+		return errRejected
+	}
 	var envelope struct {
 		OK         bool
+		ErrorCode  int `json:"error_code"`
 		Result     json.RawMessage
 		Parameters struct {
 			Retry int `json:"retry_after"`
@@ -77,10 +81,10 @@ func (a *API) request(ctx context.Context, method, contentType string, body io.R
 	if json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&envelope) != nil {
 		return errTelegram
 	}
-	if resp.StatusCode == 429 && envelope.Parameters.Retry > 0 {
+	if (resp.StatusCode == 429 || envelope.ErrorCode == 429) && envelope.Parameters.Retry > 0 {
 		return RetryAfter(time.Duration(envelope.Parameters.Retry) * time.Second)
 	}
-	if !envelope.OK && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 {
+	if !envelope.OK && envelope.ErrorCode >= 400 && envelope.ErrorCode < 500 && envelope.ErrorCode != 408 && envelope.ErrorCode != 429 {
 		return errRejected
 	}
 	if !envelope.OK || resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -99,17 +103,49 @@ func (a *API) call(ctx context.Context, method string, data any, out any) error 
 	return a.request(ctx, method, "application/json", bytes.NewReader(body), out)
 }
 func (a *API) Me(ctx context.Context) (User, error) {
-	var user User
-	err := a.call(ctx, "getMe", struct{}{}, &user)
-	if err == nil && (user.ID <= 0 || user.Username == "") {
-		err = errTelegram
+	backoff := time.Second
+	for ctx.Err() == nil {
+		var user User
+		attempt, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := a.call(attempt, "getMe", struct{}{}, &user)
+		cancel()
+		if err == nil && user.ID > 0 && user.Username != "" {
+			return user, nil
+		}
+		if errors.Is(err, errRejected) {
+			return User{}, err
+		}
+		if !waitTelegramRetry(ctx, backoff, err) {
+			break
+		}
+		backoff = min(2*backoff, 5*time.Second)
 	}
-	return user, err
+	return User{}, ctx.Err()
+}
+
+func waitTelegramRetry(ctx context.Context, delay time.Duration, err error) bool {
+	var limited RetryAfter
+	if errors.As(err, &limited) {
+		delay = max(delay, time.Duration(limited))
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 func (a *API) updates(ctx context.Context, offset int64) ([]Update, error) {
 	var result []Update
 	err := a.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 10, "allowed_updates": []string{"callback_query", "message"}}, &result)
 	return result, err
+}
+func (a *API) acknowledge(ctx context.Context, offset int64) error {
+	var ignored []Update
+	return a.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 0, "limit": 1,
+		"allowed_updates": []string{"callback_query", "message"}}, &ignored)
 }
 func (a *API) Send(ctx context.Context, chat int64, text string, markup any) (Message, error) {
 	request := map[string]any{"chat_id": chat, "text": text}

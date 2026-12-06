@@ -348,7 +348,7 @@ func NoticeRole(kind, key string) string {
 		switch parts[2] {
 		case "decline", "question", "partial", "ready", "review", "canceled":
 			return "master"
-		case "limit", "offer", "clarify", "answer", "canceled-card", "canceled-link", "extra-receipt":
+		case "limit", "offer", "clarify", "subset", "answer", "canceled-card", "canceled-link", "extra-receipt":
 			return "client"
 		}
 	}

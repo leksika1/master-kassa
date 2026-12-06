@@ -81,6 +81,22 @@ type Line struct {
 	VATCode          int
 	PaymentSubject   string
 }
+
+// QuantityTotals validates both an individual line and the accumulated quantity of its code.
+type QuantityTotals map[string]decimal.Decimal
+
+func (totals QuantityTotals) Add(code string, quantity decimal.Decimal, allowed func(decimal.Decimal) bool) bool {
+	if !allowed(quantity) {
+		return false
+	}
+	sum := totals[code].Add(quantity)
+	if !allowed(sum) {
+		return false
+	}
+	totals[code] = sum
+	return true
+}
+
 type Request struct {
 	Code     string
 	Quantity decimal.Decimal

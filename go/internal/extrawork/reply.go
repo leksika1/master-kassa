@@ -2,6 +2,7 @@ package extrawork
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 
@@ -125,6 +126,30 @@ func (s *Service) Reply(ctx context.Context, target OfferRef, action Action, cho
 		if err != nil {
 			return err
 		}
+		var selected []Line
+		details := Details{"draft_id": draft.ID, "master_approval_id": draft.Details.id("master_id"),
+			"offer_version": target.Version, "offer_message_id": replyTo}
+		switch label {
+		case yes:
+			if !draft.Details.flag("done") {
+				if err := s.checkDraftQuantities(rows); err != nil {
+					return err
+				}
+			}
+		case partial:
+			label = unclear
+			if !draft.Details.flag("done") {
+				if picked, err := s.selectedLines(rows, result.Selection); err == nil {
+					label, selected = partialPreview, picked
+					selectionData := make([]Details, 0, len(result.Selection))
+					for _, item := range result.Selection {
+						selectionData = append(selectionData, Details{"line_id": item.LineID, "quantity": fixedDecimal(item.Quantity)})
+					}
+					details["selection"] = selectionData
+				}
+			}
+		}
+		details["classification"] = label
 		mode := draft.Details.text("mode")
 		var method *SavedMethod
 		if mode == cardMode && label == yes {
@@ -133,10 +158,7 @@ func (s *Service) Reply(ctx context.Context, target OfferRef, action Action, cho
 				return err
 			}
 		}
-		evidence, err := s.addApproval(ctx, tx, order.ID, action, clientExtra, draft.amount(), Details{
-			"draft_id": draft.ID, "master_approval_id": draft.Details.id("master_id"),
-			"classification": label, "offer_version": target.Version, "offer_message_id": replyTo,
-		}, nil)
+		evidence, err := s.addApproval(ctx, tx, order.ID, action, clientExtra, draft.amount(), details, nil)
 		if err != nil {
 			return err
 		}
@@ -148,7 +170,7 @@ func (s *Service) Reply(ctx context.Context, target OfferRef, action Action, cho
 			return audit(ctx, tx, order.ID, "card_conditions_changed", true)
 		}
 		issue = label == yes && draft.Details.flag("done")
-		if err := s.applyReply(ctx, tx, order, client, draft, rows, result, evidence, method); err != nil {
+		if err := s.applyReply(ctx, tx, order, client, draft, rows, label, selected, evidence, method); err != nil {
 			return err
 		}
 		return audit(ctx, tx, order.ID, "client_"+label, label == yes)
@@ -159,10 +181,10 @@ func (s *Service) Reply(ctx context.Context, target OfferRef, action Action, cho
 	return label, err
 }
 
-func (s *Service) applyReply(ctx context.Context, tx Tx, order Order, client Client, draft *Approval, rows []Line, result classification, evidence Approval, method *SavedMethod) error {
+func (s *Service) applyReply(ctx context.Context, tx Tx, order Order, client Client, draft *Approval, rows []Line, label string, selected []Line, evidence Approval, method *SavedMethod) error {
 	finished := draft.Details.flag("done")
 	switch {
-	case result.Label == yes:
+	case label == yes:
 		mode := draft.Details.text("mode")
 		details := maps.Clone(evidence.Details)
 		details["mode"], details["payment_method_id"] = mode, nil
@@ -179,11 +201,13 @@ func (s *Service) applyReply(ctx context.Context, tx Tx, order Order, client Cli
 			return ready(ctx, tx, order, draft)
 		}
 		return nil
-	case result.Label == no:
+	case label == no:
 		return decline(ctx, tx, order, draft, rows, evidence.ID, finished)
-	case result.Label == partial && !finished:
-		return s.revise(ctx, tx, order, draft, rows, evidence, result.Selection)
-	case result.Label == question:
+	case label == partialPreview:
+		return tell(ctx, tx, order.ID, client.TGID, fmt.Sprintf("subset:%d", evidence.ID),
+			fmt.Sprintf("Подтвердите новый состав допработ на %s.\n%s\n\nЧтобы сохранить текущую смету, воспользуйтесь её кнопками.", money(total(selected)), itemsText(selected)),
+			[]noticeButton{{"Подтвердить состав", "x_subset", fmt.Sprint(evidence.ID)}}, "")
+	case label == question:
 		return tell(ctx, tx, order.ID, order.MasterTGID, fmt.Sprintf("question:%d", evidence.ID),
 			"Вопрос клиента по допработам\n"+evidence.RawText,
 			[]noticeButton{{"Ответить клиенту", "x_answer", fmt.Sprint(evidence.ID)}}, "")
@@ -211,12 +235,14 @@ func decline(ctx context.Context, tx Tx, order Order, draft *Approval, rows []Li
 	return tell(ctx, tx, order.ID, order.MasterTGID, fmt.Sprintf("decline:%d", evidenceID), text, nil, "")
 }
 
-func (s *Service) revise(ctx context.Context, tx Tx, order Order, draft *Approval, rows []Line, evidence Approval, picked []selection) error {
+func (s *Service) selectedLines(rows []Line, picked []selection) ([]Line, error) {
+	const invalid = FlowError("Выберите меньший состав из текущей сметы.")
+	if !validSelection(picked, rows) {
+		return nil, invalid
+	}
 	quantities := make(map[int64]decimal.Decimal, len(picked))
-	selectionData := make([]Details, 0, len(picked))
-	for _, item := range picked {
-		quantities[item.LineID] = item.Quantity
-		selectionData = append(selectionData, Details{"line_id": item.LineID, "quantity": fixedDecimal(item.Quantity)})
+	for _, choice := range picked {
+		quantities[choice.LineID] = choice.Quantity
 	}
 	lines := make([]Line, 0, len(picked))
 	for _, row := range rows {
@@ -224,26 +250,105 @@ func (s *Service) revise(ctx context.Context, tx Tx, order Order, draft *Approva
 		if !ok {
 			continue
 		}
-		if !s.allowsQuantity(row.Code, qty) {
-			return FlowError(fmt.Sprintf("Недопустимое количество для «%s».", row.Code))
-		}
+		row.Quantity = qty
 		row.Total = row.UnitPrice.Mul(qty).Round(2)
-		if !row.Total.IsPositive() {
-			return FlowError("Стоимость оставшейся позиции меньше копейки. Уточните количество.")
-		}
-		row.ID, row.ApprovalID, row.Status, row.Quantity = 0, 0, proposed, qty
 		lines = append(lines, row)
 	}
-	details := maps.Clone(evidence.Details)
-	details["selection"] = selectionData
-	if err := tx.UpdateApprovalDetails(ctx, evidence.ID, details); err != nil {
-		return err
+	if !total(lines).LessThan(total(rows)) {
+		return nil, invalid
 	}
+	if err := s.checkDraftQuantities(lines); err != nil {
+		return nil, err
+	}
+	return lines, nil
+}
+
+func (s *Service) ConfirmSelection(ctx context.Context, orderID, previewID int64, action Action) (string, error) {
+	outcome := partial
+	err := s.store.InTx(ctx, func(tx Tx) error {
+		order, _, err := s.clientOpen(ctx, tx, orderID, action.Actor)
+		if err != nil {
+			return err
+		}
+		evidence, err := tx.Approval(ctx, previewID)
+		if err != nil {
+			return err
+		}
+		const missing = FlowError("Предложенный состав не найден.")
+		if evidence == nil || evidence.OrderID != order.ID || evidence.Actor != action.Actor || evidence.Type != clientExtra {
+			return missing
+		}
+		switch evidence.Details.text("classification") {
+		case partialPreview, partial:
+		default:
+			return missing
+		}
+		if evidence.Details.id("confirmed_message_id") != 0 {
+			outcome = repeated
+			return nil
+		}
+		if action.MessageID <= 0 || action.EventKey == "" {
+			return missing
+		}
+		draft, err := getDraft(ctx, tx, order.ID, evidence.Details.id("draft_id"))
+		if err != nil {
+			return err
+		}
+		if err = checkOffer(draft, evidence.Details.id("offer_version")); err != nil {
+			return err
+		}
+		if draft.Details.flag("done") {
+			return missing
+		}
+		rows, err := tx.ExtraLines(ctx, order.ID, draft.ID)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(evidence.Details["selection"])
+		if err != nil {
+			return err
+		}
+		var stored []struct {
+			LineID   int64           `json:"line_id"`
+			Quantity json.RawMessage `json:"quantity"`
+		}
+		if json.Unmarshal(raw, &stored) != nil {
+			return missing
+		}
+		picked := make([]selection, 0, len(stored))
+		for _, item := range stored {
+			qty, ok := decodeQuantity(item.Quantity)
+			if !ok {
+				return missing
+			}
+			picked = append(picked, selection{item.LineID, qty})
+		}
+		lines, err := s.selectedLines(rows, picked)
+		if err != nil {
+			return err
+		}
+		details := maps.Clone(evidence.Details)
+		details["classification"], details["confirmed_message_id"], details["confirmed_event_key"] = partial, action.MessageID, action.EventKey
+		if err = tx.UpdateApprovalDetails(ctx, evidence.ID, details); err != nil {
+			return err
+		}
+		if err = s.revise(ctx, tx, order, draft, rows, *evidence, lines); err != nil {
+			return err
+		}
+		return audit(ctx, tx, order.ID, "client_partial_confirmed", true)
+	})
+	return outcome, err
+}
+
+func (s *Service) revise(ctx context.Context, tx Tx, order Order, draft *Approval, rows []Line, evidence Approval, lines []Line) error {
 	if err := changeState(ctx, tx, draft, revised, nil); err != nil {
 		return err
 	}
 	if err := updateLines(ctx, tx, rows, declined); err != nil {
 		return err
+	}
+	for i := range lines {
+		lines[i].ID, lines[i].ApprovalID, lines[i].Status = 0, 0, proposed
 	}
 	child, err := s.saveDraft(ctx, tx, order.ID, evidence.sourceAction(fmt.Sprintf("partial:%d", evidence.ID)), lines,
 		draft.Details.text("finding"), draft.ID)
@@ -251,7 +356,7 @@ func (s *Service) revise(ctx context.Context, tx Tx, order Order, draft *Approva
 		return err
 	}
 	return tell(ctx, tx, order.ID, order.MasterTGID, fmt.Sprintf("partial:%d", child.ID),
-		fmt.Sprintf("Клиент предложил сократить допработы. Подтвердите обновлённую смету на %s.\n%s", money(child.amount()), itemsText(lines)),
+		fmt.Sprintf("Клиент подтвердил новый состав допработ. Проверьте обновлённую смету на %s.\n%s", money(child.amount()), itemsText(lines)),
 		[]noticeButton{{"Подтвердить смету", "x_confirm", fmt.Sprint(child.ID)}}, "")
 }
 

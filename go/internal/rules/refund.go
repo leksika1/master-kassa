@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/leksika1/master-kassa/go/internal/db"
@@ -116,25 +117,46 @@ func (g *Guard) checkRefundBalance(ctx context.Context, q db.Queryer, order *db.
 	}
 	type localRefund struct {
 		id      *string
+		key     string
 		amount  decimal.Decimal
 		details db.Object
 	}
-	rows, err := q.Query(ctx, `select r.refund_id,r.amount,a.details from refund_ops r join approvals a on a.id=r.approval_id
+	rows, err := q.Query(ctx, `select r.refund_id,r.idempotency_key,r.amount,a.details from refund_ops r join approvals a on a.id=r.approval_id
  where r.payment_op_id=$1 and r.status in ('reserved','unknown','pending','succeeded')`, payment.ID)
 	local, err := db.All(rows, err, func(row db.Scanner) (localRefund, error) {
 		var x localRefund
-		err := row.Scan(&x.id, &x.amount, &x.details)
+		err := row.Scan(&x.id, &x.key, &x.amount, &x.details)
 		return x, err
 	})
 	if err != nil {
 		return err
 	}
 	committed := decimal.Zero
-	localIDs := map[string]bool{}
+	localIDs := make(map[string]bool)
 	for _, row := range local {
 		if row.id != nil {
 			localIDs[*row.id] = true
-			if external[*row.id] != nil {
+		}
+	}
+	type signature struct{ description, amount string }
+	unlinked := make(map[signature][]string)
+	for id, row := range external {
+		description, ok := row["description"].(string)
+		if !localIDs[id] && ok {
+			sum, _ := domain.ParseAmount(row["amount"])
+			key := signature{description, sum.StringFixed(2)}
+			unlinked[key] = append(unlinked[key], id)
+		}
+	}
+	for _, row := range local {
+		if row.id != nil && external[*row.id] != nil {
+			continue
+		}
+		if description, ok := row.details["refund_description_sent"].(string); row.id == nil && ok &&
+			strings.HasSuffix(description, " · MK:"+row.key) {
+			matches := unlinked[signature{description, row.amount.StringFixed(2)}]
+			if len(matches) == 1 && !localIDs[matches[0]] {
+				localIDs[matches[0]] = true
 				continue
 			}
 		}

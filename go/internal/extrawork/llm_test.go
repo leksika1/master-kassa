@@ -25,7 +25,11 @@ func TestReplyClassifier(t *testing.T) {
 		{"не делайте", no, "0.95", `[]`, no},
 		{"давайте, но без антифриза", partial, "0.95", pump, partial},
 		{"а можно только левый?", partial, "0.92", pump, partial},
+
 		{"оставьте два с половиной литра антифриза", partial, "0.9", coolant, partial},
+		{"оставьте 2,5 литра антифриза", partial, "0.9", `[{"line_id":17,"quantity_choice":"requested"}]`, partial},
+		{"оставьте антифриз", partial, "0.9", `[{"line_id":17,"quantity_choice":"requested"}]`, unclear},
+		{"оставьте антифриз", partial, "0.9", `[{"line_id":17,"quantity_choice":"original"}]`, partial},
 		{"а сколько будет без помпы?", question, "0.96", `[]`, question},
 		{"а сколько будет без помпы?", partial, "0.96", coolant, question},
 		{"почему без этого нельзя?", question, "0.97", `[]`, question},
@@ -76,7 +80,7 @@ func TestMalformedClassificationAndNoLLMFallback(t *testing.T) {
 			t.Fatalf("accepted malformed classification %s", raw)
 		}
 	}
-	for text, want := range map[string]string{"да": yes, "нет, спасибо": no, "сколько?": question, "а почему?": unclear, "ок": unclear} {
+	for text, want := range map[string]string{"да": yes, "нет, спасибо": no, "сколько?": question, "а почему?": question, "ок": unclear} {
 		if result := classify(t.Context(), nil, text, nil); result.Label != want {
 			t.Errorf("fallback %q = %q, want %q", text, result.Label, want)
 		}

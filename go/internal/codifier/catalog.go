@@ -239,17 +239,35 @@ func (i Item) AllowsQuantity(q decimal.Decimal) bool {
 		(i.MaxQuantity == nil || q.LessThanOrEqual(i.MaxQuantity.Decimal))
 }
 
+func (c *Catalog) CheckDraftQuantities(lines []domain.Line) error {
+	totals := make(domain.QuantityTotals)
+	for _, line := range lines {
+		item, ok := c.ByCode[line.Code]
+		if !ok {
+			return fmt.Errorf("Неизвестный код «%s».", line.Code)
+		}
+		if !totals.Add(line.Code, line.Quantity, item.AllowsQuantity) {
+			return fmt.Errorf("Недопустимое количество для «%s».", line.Code)
+		}
+		if line.Unit != item.Unit {
+			return fmt.Errorf("Уточните единицу измерения для «%s».", line.Code)
+		}
+	}
+	return nil
+}
+
 func (c *Catalog) Estimate(requests []domain.Request) ([]domain.Line, error) {
 	if len(requests) < 1 || len(requests) > 100 {
 		return nil, fmt.Errorf("В смете должно быть от 1 до 100 позиций.")
 	}
 	lines := make([]domain.Line, 0, len(requests))
+	totals := make(domain.QuantityTotals)
 	for _, request := range requests {
 		item, ok := c.ByCode[request.Code]
 		if !ok {
 			return nil, fmt.Errorf("Неизвестный код «%s».", request.Code)
 		}
-		if !item.AllowsQuantity(request.Quantity) {
+		if !totals.Add(request.Code, request.Quantity, item.AllowsQuantity) {
 			return nil, fmt.Errorf("Недопустимое количество для «%s».", request.Code)
 		}
 		total, err := domain.CheckLine(request.Code, request.Quantity, item.Price.Decimal)
