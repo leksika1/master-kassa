@@ -22,4 +22,6 @@ def test_generate_offline_upgrade_sql(monkeypatch, revisions):
         assert "CREATE TABLE digest_deliveries" in sql
         assert "INSERT INTO digest_deliveries" in sql
     assert "CREATE TABLE handled_telegram_updates" in sql
+    assert "ADD COLUMN consent_reminder_at" in sql
+    assert "CREATE INDEX ix_approvals_consent_reminder_at" in sql
     assert "COMMIT;" in sql

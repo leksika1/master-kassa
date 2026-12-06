@@ -2,8 +2,8 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text,
-    UniqueConstraint,
+    JSON, BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text,
+    UniqueConstraint, text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -106,7 +106,11 @@ class WorkOrder(Base):
 
 class Approval(Base):
     __tablename__ = "approvals"
-    __table_args__ = (UniqueConstraint("work_order_id", "type", "event_key"),)
+    __table_args__ = (
+        UniqueConstraint("work_order_id", "type", "event_key"),
+        Index("ix_approvals_consent_reminder_at", "consent_reminder_at",
+              postgresql_where=text("consent_reminder_at IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     work_order_id: Mapped[int] = mapped_column(ForeignKey("work_orders.id"), index=True)
@@ -119,6 +123,7 @@ class Approval(Base):
     raw_text: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, default=now)
     valid_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    consent_reminder_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     details: Mapped[dict] = mapped_column(JSON, default=dict)
 
 

@@ -7,7 +7,7 @@ from aiogram.types import CallbackQuery, ForceReply, Message
 from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.states import OrderStatus
 from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
-from master_kassa.services.extra_work import ExtraWork, items_text
+from master_kassa.services.extra_work import WITHDRAW_LABEL, ExtraWork, items_text
 from master_kassa.services.orders import FlowError
 
 from .common import action_of, message_action, send_long
@@ -98,7 +98,7 @@ async def change_extra(callback: CallbackQuery, callback_data: Action, extra):
     if callback_data.verb == "x_confirm":
         outcome = await extra.confirm(order_id, target, action_of(callback, "Подтвердить смету допработ"))
         prompt = {"approved": "Допработы согласованы. Можно приступать.",
-                  "awaiting": "Запрос на согласование отправлен клиенту."}.get(outcome, "Смета уже обработана.")
+                   "awaiting": "Отправим клиенту запрос на согласование."}.get(outcome, "Смета уже обработана.")
     elif callback_data.verb == "x_done":
         result = await extra.complete(order_id, target, action_of(callback, "Допработы выполнены"))
         prompt = "Допработы отмечены выполненными. " + (
@@ -116,7 +116,7 @@ async def reoffer_payment(callback: CallbackQuery, callback_data: Action, extra)
     await extra.reoffer_payment(callback_data.order, draft_id, version,
                                 action_of(callback, "Запросить оплату выполненных допработ снова"))
     await callback.answer()
-    await callback.message.answer("Запрос отправлен клиенту.")
+    await callback.message.answer("Запрос отправлен в очередь доставки.")
 
 
 async def client_reply(callback: CallbackQuery, callback_data: Action, state: FSMContext, extra):
@@ -139,7 +139,7 @@ async def client_reply(callback: CallbackQuery, callback_data: Action, state: FS
         prompt = (await state.get_data()).get("extra_reply")
         if prompt and (prompt["order"], prompt["draft"], prompt["version"]) == (order, draft_id, version):
             await finish_client_reply(state)
-        await callback.message.answer(REPLIES[outcome])
+        await send_client_reply(callback.message, extra, outcome, draft_id)
     await callback.answer()
 
 
@@ -151,6 +151,67 @@ REPLIES = {
     "repeated": "Ваш ответ уже обработан.",
     "reoffered": "Сохранённая карта изменилась. Отправим новый запрос на оплату по ссылке.",
 }
+
+
+async def send_client_reply(message, extra, outcome, draft_id):
+    markup = None
+    if outcome == "yes":
+        targets = await extra.withdrawal_targets(message.chat.id, draft_id=draft_id)
+        if targets:
+            order_id, draft_id, consent_id, _ = targets[0]
+            markup = keyboard([button(WITHDRAW_LABEL, "x_withdraw", order_id, f"{draft_id}.{consent_id}")])
+    await message.answer(REPLIES[outcome], reply_markup=markup)
+
+
+def related_button(message, bot, verbs):
+    if message and message.from_user and message.from_user.id == bot.id and message.reply_markup:
+        for row in message.reply_markup.inline_keyboard:
+            for control in row:
+                data = control.callback_data or ""
+                if any(data.startswith(f"mk:{verb}:") for verb in verbs):
+                    return Action.unpack(data)
+    return None
+
+
+async def withdrawal_request(message: Message, bot: Bot, extra):
+    actor = message.from_user.id
+    related = related_button(message.reply_to_message, bot, ("x_withdraw", "x_reply"))
+    if related is not None:
+        draft_id, version = map(int, related.arg.split("."))
+        if related.verb == "x_withdraw":
+            return {"withdrawals": [(related.order, draft_id, version, None)]}
+        targets = await extra.withdrawal_targets(actor, draft_id=draft_id, offer_version=version)
+        return {"withdrawals": targets} if targets else False
+    if message.reply_to_message is not None or not await extra.orders.has_client_order(actor):
+        return False
+    targets = await extra.withdrawal_targets(actor)
+    return {"withdrawals": targets}
+
+
+async def withdrawal_text(message: Message, extra, withdrawals):
+    if len(withdrawals) == 1:
+        order_id, draft_id, consent_id, _ = withdrawals[0]
+        changed = await extra.withdraw(order_id, draft_id, consent_id, message_action(message, message.text))
+        await reply_to_withdrawal(message, changed)
+    elif withdrawals:
+        controls = [[button(f"Заказ №{order} · {money(amount)} · смета №{draft}",
+                            "x_withdraw", order, f"{draft}.{consent}")]
+                    for order, draft, consent, amount in withdrawals]
+        await message.answer("Выберите допработы, для которых хотите отменить согласие.",
+                             reply_markup=keyboard(*controls))
+    else:
+        await message.answer("Сейчас нет согласованных допработ, которые можно отменить.")
+
+
+async def withdrawal_button(callback: CallbackQuery, callback_data: Action, extra):
+    draft_id, consent_id = map(int, callback_data.arg.split("."))
+    changed = await extra.withdraw(callback_data.order, draft_id, consent_id, action_of(callback, WITHDRAW_LABEL))
+    await callback.answer()
+    await reply_to_withdrawal(callback.message, changed)
+
+
+async def reply_to_withdrawal(message, changed):
+    await message.answer("Согласие отменено. Сообщим мастеру." if changed else "Согласие уже отменено.")
 
 
 async def confirm_subset(callback: CallbackQuery, callback_data: Action, extra):
@@ -169,15 +230,11 @@ async def client_reply_target(message: Message, state: FSMContext, extra, bot: B
         target = explicit["order"], explicit["draft"], explicit["version"]
     else:
         target = await extra.find_reply(actor, reply_to=replied_to.message_id)
-        if target is None and replied_to.from_user and replied_to.from_user.id == bot.id and replied_to.reply_markup:
+        if target is None:
             # Telegram may include the original buttons even when the send response was lost.
-            for row in replied_to.reply_markup.inline_keyboard:
-                reply_button = next((button for button in row
-                                     if (button.callback_data or "").startswith("mk:x_reply:")), None)
-                if reply_button:
-                    action = Action.unpack(reply_button.callback_data)
-                    target = await extra.find_reply(actor, uncertain_offer=(action.order, action.arg))
-                    break
+            action = related_button(replied_to, bot, ("x_reply",))
+            if action:
+                target = await extra.find_reply(actor, uncertain_offer=(action.order, action.arg))
     return {"extra_target": target} if target else False
 
 
@@ -194,7 +251,7 @@ async def client_text(message: Message, extra, extra_target, state: FSMContext |
     if state is not None:
         await finish_client_reply(state)
     if result in REPLIES:
-        await message.answer(REPLIES[result])
+        await send_client_reply(message, extra, result, extra_target[1])
 
 
 async def reply_to_offer(message: Message):
@@ -227,6 +284,9 @@ def build_router():
     router.message.register(choose_order, Command("extra"))
     router.message.register(finding_text, ExtraInput.finding, plain_text)
     router.message.register(finding_voice, ExtraInput.finding, F.voice)
+    router.message.register(withdrawal_text, StateFilter(None, ExtraInput.client_reply),
+                            F.text, F.text.func(lambda text: text.strip().casefold() == "отменить"),
+                            withdrawal_request)
     router.message.register(client_text, StateFilter(None, ExtraInput.client_reply),
                             F.reply_to_message, plain_text, client_reply_target)
     router.message.register(reply_to_offer, ExtraInput.client_reply, plain_text)
@@ -235,6 +295,7 @@ def build_router():
     router.callback_query.register(change_extra, Action.filter(F.verb.in_({"x_confirm", "x_done", "x_retry"})))
     router.callback_query.register(reoffer_payment, Action.filter(F.verb == "x_reoffer"))
     router.callback_query.register(client_reply, Action.filter(F.verb.in_({"x_yes", "x_no", "x_reply"})))
+    router.callback_query.register(withdrawal_button, Action.filter(F.verb == "x_withdraw"))
     router.callback_query.register(confirm_subset, Action.filter(F.verb == "x_subset"))
     router.callback_query.register(ask_master, Action.filter(F.verb == "x_answer"))
     return router

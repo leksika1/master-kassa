@@ -1,7 +1,7 @@
 import asyncio
 from collections import Counter
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, update
 
+from master_kassa.bot import notifications
 from master_kassa.db.models import Approval, EstimateLine, Notification, PaymentOp, RefundOp, WorkOrder, now
 from master_kassa.domain.money import amount_json
 from master_kassa.domain.states import LineStatus, OperationStatus, OrderStatus, Purpose
@@ -27,6 +28,7 @@ from master_kassa.services.orders import FlowError, Orders, bootstrap
 from master_kassa.services.refunds import Refunds, refund_lines
 from master_kassa.services.request_limits import ExpensiveRequests
 from master_kassa.workers.poller import RESERVATION_TIMEOUT
+from master_kassa.workers import poller
 
 pytestmark = pytest.mark.postgres
 
@@ -124,6 +126,37 @@ def assert_payment(provider, payment):
                 if row["payment_id"] == payment.payment_id and row["type"] == "payment"]
     assert receipt["items"] == payment.receipt["items"]
     assert_money(payment.amount, entry, receipt)
+
+
+async def test_concurrent_consent_workers_send_each_reminder_once(shop, action, monkeypatch):
+    order_id = await start_work(shop, action, limit=Decimal("0.00"))
+    draft_id, _, _ = await shop.extra.propose(order_id, action(MASTER, "антифриз x 1"))
+    assert await shop.extra.confirm(order_id, draft_id, action(MASTER)) == "awaiting"
+    at = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    monkeypatch.setattr(notifications, "now", lambda: at)
+    monkeypatch.setattr(poller, "now", lambda: at)
+    sent = []
+
+    async def send(chat, text, **_kwargs):
+        sent.append((chat, text))
+        return SimpleNamespace(message_id=len(sent))
+
+    delivery = notifications.Delivery(shop.sessions, shop.orders.business_id,
+                                      SimpleNamespace(send_message=send), fake=True)
+    await delivery.tick()
+    restarted = ExtraWorkPoller(shop.extra, shop.orders.business_id)
+    at += timedelta(hours=3)
+    results = await race(shop.poller._poll_consent_reminders(), restarted._poll_consent_reminders())
+    assert_denials(results)
+    results = await race(delivery.tick(), delivery.tick())
+    assert_denials(results)
+    assert sum(chat == CLIENT and "Если будет удобно" in text for chat, text in sent) == 2
+    assert sum(chat == MASTER and "Клиент не ответил" in text for chat, text in sent) == 1
+    async with shop.sessions() as session:
+        rows = list(await session.scalars(select(Notification).where(Notification.data["consent_slot"]
+                                                                   .as_string().is_not(None))))
+        assert {row.data["consent_slot"] for row in rows} == {"first", "second", "handoff"}
+        assert len(rows) == 3 and all(row.delivered_parts == 1 for row in rows)
 
 
 async def start_work(shop, action, *, limit=None):

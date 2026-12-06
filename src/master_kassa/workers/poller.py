@@ -6,6 +6,8 @@ from decimal import DecimalException
 
 from sqlalchemy import or_, select
 
+from master_kassa.bot.texts import money
+from master_kassa.config import SERVICE_TIME
 from master_kassa.db.models import (
     Approval, AuditLog, Business, Client, PaymentOp, RefundOp, SavedPaymentMethod, WorkOrder, now, utc,
 )
@@ -18,6 +20,9 @@ from master_kassa.mcp.types import MCPError
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.services.billing import failed_checkout_details, schedule_link
 from master_kassa.services.claims import Claims
+from master_kassa.services.extra_work import (
+    CONSENT_HANDOFF, CONSENT_REMINDER, DRAFT, ExtraWork, consent_evening_cutoff, status, tell,
+)
 from master_kassa.services.orders import FlowError
 from master_kassa.services.payment_observation import checkout_metadata, record_payment_observation
 
@@ -52,7 +57,68 @@ class Poller:
                 logger.error("poll_handler_failed handler=%s type=%s", name, type(exc).__name__)
 
     def _tick_handlers(self):
-        return ("payments", self._poll_payments), ("refunds", self._poll_refunds)
+        return (
+            ("consent_reminders", self._poll_consent_reminders),
+            ("payments", self._poll_payments),
+            ("refunds", self._poll_refunds),
+        )
+
+    async def _poll_consent_reminders(self):
+        async with self.sessions() as session:
+            drafts = (await session.execute(select(Approval.work_order_id, Approval.id).join(WorkOrder).where(
+                WorkOrder.business_id == self.business_id, WorkOrder.status != OrderStatus.CLOSED,
+                WorkOrder.closed_at.is_(None), Approval.type == DRAFT, Approval.consent_reminder_at <= now(),
+            ).order_by(Approval.consent_reminder_at, Approval.id))).all()
+        for order_id, draft_id in drafts:
+            try:
+                while await self._queue_consent_reminder(order_id, draft_id):
+                    pass
+            except Exception as exc:
+                logger.warning("consent_reminder_unavailable draft_id=%s type=%s", draft_id, type(exc).__name__)
+
+    def _consent_reminder_times(self, draft):
+        settings = self.guard.consent_settings
+        started = datetime.fromisoformat(draft.details["consent_requested_at"])
+        first, second = (started + timedelta(minutes=minutes) for minutes in settings.consent_reminder_minutes)
+        evening = utc(datetime.combine(started.astimezone(SERVICE_TIME).date(), settings.consent_evening_time,
+                                       SERVICE_TIME))
+        times = {"first": first, "second": second}
+        if second <= consent_evening_cutoff(started) and second < evening:
+            times["evening"] = evening
+        sent = draft.details.get("consent_evening_sent_at")
+        deadline = started + timedelta(hours=3)
+        times["handoff"] = min(deadline, datetime.fromisoformat(sent)) if sent else deadline
+        return times
+
+    async def _queue_consent_reminder(self, order_id, draft_id):
+        async with self.sessions.begin() as session:
+            order = await locked_order(session, order_id)
+            draft = await session.get(Approval, draft_id)
+            if (order.status == OrderStatus.CLOSED or order.closed_at is not None
+                    or draft.details["state"] != "awaiting" or draft.details.get("consent_answered")
+                    or draft.consent_reminder_at is None or utc(draft.consent_reminder_at) > now()):
+                return False
+            queued = draft.details.get("consent_reminders", [])
+            times = {slot: at for slot, at in self._consent_reminder_times(draft).items() if slot not in queued}
+            slot = min(times, key=times.get, default=None)
+            if slot is None or times[slot] > now():
+                draft.consent_reminder_at = times.get(slot)
+                return False
+            target = f"{draft.id}.{draft.details['offer_version']}"
+            if slot == "handoff":
+                await tell(session, order, order.master_tg_id, f"{CONSENT_HANDOFF}:{target}",
+                           "Клиент не ответил: позвоните ему.", role="master", consent_offer=target,
+                           consent_slot=slot)
+            else:
+                client = await session.get(Client, order.client_id)
+                await tell(session, order, client.tg_id, f"{CONSENT_REMINDER}:{target}:{slot}",
+                           f"Если будет удобно, посмотрите смету допработ на {money(draft.amount)}. "
+                           "Можно ответить на это сообщение или выбрать кнопку.",
+                           role="client", buttons=ExtraWork.offer_buttons(target), offer=target,
+                           consent_offer=target, consent_slot=slot)
+            status(draft, "awaiting", consent_reminders=[*queued, slot])
+            draft.consent_reminder_at = min((at for other, at in times.items() if other != slot), default=None)
+            return True
 
     async def _poll_payments(self):
         async with self.sessions() as session:

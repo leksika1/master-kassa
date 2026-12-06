@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from master_kassa.bot.extra_work import ask_master, extra_renderer, master_answer, register_extra_work
 from master_kassa.bot.notifications import Delivery
+from master_kassa.config import ConsentSettings
 from master_kassa.db.models import EstimateLine
 
 
@@ -64,6 +65,42 @@ class TelegramSession(BaseSession):
     async def stream_content(self, *args, **kwargs):
         raise AssertionError("This scenario does not download files")
         yield  # BaseSession requires an async iterator.
+
+
+@pytest.mark.parametrize("withdraw_by_button", [False, True])
+async def test_dispatcher_can_withdraw_prior_approval(shop, withdraw_by_button):
+    order = await shop.start("0")
+    await shop.propose(order)
+    telegram = TelegramSession()
+    dp = Dispatcher(runtime=SimpleNamespace(orders=shop.orders))
+    register_extra_work(dp, shop.billing, shop.llm)
+    async with Bot("123:local-stub", session=telegram) as bot:
+        delivery = Delivery(shop.sessions, shop.orders.business_id, bot, fake=True,
+                            consent_settings=ConsentSettings(quiet_hours="00:00-00:00"))
+        await delivery.tick()
+        offer = next(message for message in telegram.messages if "Согласны?" in message.text)
+        client = User(id=22, is_bot=False, first_name="Клиент")
+
+        async def click(message, number):
+            data = message.reply_markup.inline_keyboard[0][0].callback_data
+            callback = CallbackQuery(id=str(number), from_user=client, chat_instance="22",
+                                     message=message, data=data)
+            await dp.feed_update(bot, Update(update_id=number, callback_query=callback))
+
+        await click(offer, 1)
+        confirmation = telegram.messages[-1]
+        assert confirmation.text == "Согласие сохранено."
+        assert confirmation.reply_markup.inline_keyboard[0][0].text == "Отменить согласие"
+        if withdraw_by_button:
+            await click(confirmation, 2)
+        else:
+            incoming = Message(message_id=2, from_user=client, chat=confirmation.chat,
+                               date=datetime.now(UTC), text="отменить")
+            await dp.feed_update(bot, Update(update_id=2, message=incoming))
+        assert telegram.messages[-1].text.startswith("Согласие отменено.")
+        await delivery.tick()
+        assert any("Клиент отменил согласие — не выполняйте" in message.text and message.chat.id == 11
+                   for message in telegram.messages)
 
 
 @pytest.mark.parametrize("shorten", [False, True])

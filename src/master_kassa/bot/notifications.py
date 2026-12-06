@@ -1,16 +1,19 @@
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from aiogram.exceptions import TelegramRetryAfter
 from sqlalchemy import select
 
-from master_kassa.db.models import Business, Client, Notification, PaymentOp, WorkOrder, now, utc
-from master_kassa.db.repositories import REFUND_NOTICES, notice_role
-from master_kassa.domain.states import OperationStatus, Purpose
+from master_kassa.config import ConsentSettings
+from master_kassa.db.models import Approval, Business, Client, Notification, PaymentOp, WorkOrder, now, utc
+from master_kassa.db.repositories import REFUND_NOTICES, locked_order, notice_role
+from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
 from master_kassa.services.claims import claim_client_label, claim_resolution_text
-from master_kassa.services.extra_work import NOTICE
+from master_kassa.services.extra_work import (
+    CONSENT_HANDOFF, CONSENT_REMINDER, DRAFT, NOTICE, consent_evening_cutoff, status, waiting_for_consent,
+)
 
 from .claims import proposal_card, visit_button
 from .keyboards import button, keyboard, limit_keyboard
@@ -20,6 +23,7 @@ from .texts import ACCEPT_CHECKOUT, LIMIT_INSTRUCTIONS, START_CONSENT, final_wor
 logger = logging.getLogger(__name__)
 PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы"}
 RETRY_DELAY = timedelta(minutes=2)
+DIRECT_EXTRA_REPLIES = {"answer", "clarify", "subset"}
 
 
 def _long_message_parts(text: str):
@@ -183,9 +187,11 @@ def render_notice(order, kind, data, fake):
 
 
 class Delivery:
-    def __init__(self, sessions, business_id, bot, *, fake: bool, renderer=render):
+    def __init__(self, sessions, business_id, bot, *, fake: bool, renderer=render,
+                 consent_settings: ConsentSettings | None = None):
         self.sessions, self.business_id, self.bot, self.fake = sessions, business_id, bot, fake
         self.renderer = renderer
+        self.consent_settings = consent_settings or ConsentSettings()
 
     async def run(self):
         while True:
@@ -210,6 +216,18 @@ class Delivery:
                     return
                 event, order, business, client_tg_id = row
                 if not self._authorized(event, order, business, client_tg_id):
+                    event.delivered_at = now()
+                    continue
+                if self._observe_quiet_hours(event, client_tg_id):
+                    quiet_until = self.consent_settings.quiet_until(now())
+                    if quiet_until is not None:
+                        event.next_attempt_at = utc(quiet_until)
+                        continue
+                consent_target = self._consent_target(event)
+                active_consent = event.data.get("active_consent")
+                if (consent_target or active_consent) and not await self._valid_extra_notice(
+                    session, event, consent_target, active_consent,
+                ):
                     event.delivered_at = now()
                     continue
                 if event.kind in {"checkout", "reminder"}:
@@ -248,6 +266,11 @@ class Delivery:
                 logger.warning("notification_outcome_unknown id=%s type=%s", event.id, type(exc).__name__)
                 continue
             async with self.sessions.begin() as session:
+                consent_delivery = last and consent_target and (
+                    self._is_original_offer(event) or event.data.get("consent_slot") == "evening"
+                )
+                if consent_delivery:
+                    order = await locked_order(session, event.work_order_id)
                 event = await session.get(Notification, event.id, with_for_update=True)
                 event.delivered_parts += 1
                 event.delivery_uncertain_at = None
@@ -256,6 +279,8 @@ class Delivery:
                 event.delivered_at = now()
                 if event.data.get("offer"):
                     event.data = {**event.data, "message_id": sent.message_id}
+                if consent_delivery and order.status != OrderStatus.CLOSED and order.closed_at is None:
+                    await self._advance_consent_reminders(session, event, consent_target)
                 if event.kind == "checkout" and event.data["purpose"] == Purpose.FINAL:
                     order = await session.get(WorkOrder, event.work_order_id, with_for_update=True)
                     if order.voice_received_at and order.voice_link_logged_at is None:
@@ -270,14 +295,77 @@ class Delivery:
             event.next_attempt_at = now() + delay
 
     @staticmethod
-    def _authorized(event, order, business, client_tg_id):
+    def _suffix(event):
+        return event.key.split(":", 2)[-1]
+
+    @classmethod
+    def _is_original_offer(cls, event):
+        return event.kind == NOTICE and cls._suffix(event).startswith("offer:") and bool(event.data.get("offer"))
+
+    @classmethod
+    def _consent_target(cls, event):
+        if event.kind == NOTICE:
+            return event.data.get("consent_offer") or (event.data.get("offer") if cls._is_original_offer(event) else None)
+        return None
+
+    @staticmethod
+    async def _valid_extra_notice(session, event, target, active_consent):
+        order = await session.get(WorkOrder, event.work_order_id, populate_existing=True, with_for_update=True)
+        if order.status == OrderStatus.CLOSED or order.closed_at is not None:
+            return False
+        draft_id, version = map(int, (target or active_consent).split("."))
+        draft = await session.get(Approval, draft_id)
+        if draft is None or draft.type != DRAFT or draft.work_order_id != order.id:
+            return False
+        if active_consent:
+            return draft.details["state"] == "approved" and draft.details["consent_id"] == version
+        if not waiting_for_consent(draft, version):
+            return False
+        if event.data.get("consent_slot") == "evening":
+            second_sent_at = await session.scalar(select(Notification.delivered_at).where(
+                Notification.key == f"{order.id}:{NOTICE}:{CONSENT_REMINDER}:{target}:second:0",
+                Notification.delivered_parts > 0,
+            ))
+            requested_at = datetime.fromisoformat(draft.details["consent_requested_at"])
+            return second_sent_at is not None and utc(second_sent_at) <= consent_evening_cutoff(requested_at)
+        return True
+
+    @classmethod
+    async def _advance_consent_reminders(cls, session, event, target):
+        draft_id, version = map(int, target.split("."))
+        draft = await session.get(Approval, draft_id)
+        if not waiting_for_consent(draft, version):
+            return
+        at = event.delivered_at
+        if cls._is_original_offer(event):
+            status(draft, "awaiting", consent_requested_at=at.isoformat())
+            draft.consent_reminder_at = at
+        elif "handoff" not in draft.details.get("consent_reminders", []):
+            status(draft, "awaiting", consent_evening_sent_at=at.isoformat())
+            draft.consent_reminder_at = at
+
+    @classmethod
+    def _observe_quiet_hours(cls, event, client_tg_id):
+        suffix = cls._suffix(event)
+        extra = suffix.partition(":")[0] if event.kind == NOTICE else None
+        if cls._role(event, client_tg_id) == "client":
+            return (not event.data.get("direct_reply") and extra not in DIRECT_EXTRA_REPLIES
+                    and event.kind != "claim_visit_time")
+        return event.kind == "overdue" or extra in {CONSENT_HANDOFF, "question"}
+
+    @classmethod
+    def _role(cls, event, client_tg_id):
         role = event.recipient_role
         if role is None:
             # Existing queue rows predate recipient roles. Refund notices were sent to both roles.
-            suffix = event.key.split(":", 2)[-1]
-            role = notice_role(event.kind, suffix)
+            role = notice_role(event.kind, cls._suffix(event))
             if event.kind in REFUND_NOTICES:
                 role = "client" if event.recipient == client_tg_id else "owner"
+        return role
+
+    @classmethod
+    def _authorized(cls, event, order, business, client_tg_id):
+        role = cls._role(event, client_tg_id)
         if role == "owner":
             return event.recipient in business.owner_tg_ids
         if role == "master":

@@ -1,7 +1,8 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from master_kassa.db.models import Approval, WorkOrder, utc
+from master_kassa.domain.states import ConsentType
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,17 @@ def recorded(approval: Approval | None, order: WorkOrder, at: datetime) -> bool:
         and utc(approval.created_at) <= at
         and (approval.valid_until is None or at < utc(approval.valid_until))
     )
+
+
+def extra_consent_expiry(approval: Approval | None, ttl_hours: float) -> datetime | None:
+    if approval is None or approval.type != ConsentType.CLIENT_EXTRA:
+        return None
+    if approval.valid_until is not None:
+        return utc(approval.valid_until)
+    if approval.details.get("classification") == "limit":
+        return None
+    # Explicit consents recorded before TTL was introduced have no stored deadline.
+    return utc(approval.created_at) + timedelta(hours=ttl_hours)
 
 
 def from_action(order, action, kind, purpose, amount, **details) -> Approval:
