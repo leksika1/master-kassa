@@ -171,7 +171,10 @@ async def main():
             )
             exit_stack.push_async_callback(stt.close)
         else:
-            stt = LocalWhisper(settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type)
+            stt = LocalWhisper(
+                settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type,
+                cpu_threads=settings.stt_cpu_threads, timeout_seconds=settings.stt_timeout_seconds,
+            )
         bot = await exit_stack.enter_async_context(build_bot(settings))
         runtime, dp, delivery = await build_runtime(
             settings, sessions, catalog, transport, chat, stt, bot,
@@ -181,6 +184,7 @@ async def main():
         await dp.emit_startup(bot=bot)
         exit_stack.push_async_callback(dp.emit_shutdown, bot=bot)
         tasks = start_runtime_tasks(settings, runtime, dp, delivery)
+        warmup = asyncio.create_task(stt.warm_up()) if isinstance(stt, LocalWhisper) else None
         polling = asyncio.create_task(poll_telegram(bot, dp, runtime.billing.guard, stopping))
         tasks.append(polling)
         try:
@@ -192,6 +196,8 @@ async def main():
             if polling not in finished:
                 raise RuntimeError("A background task stopped unexpectedly")
         finally:
+            if warmup is not None:
+                tasks.append(warmup)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

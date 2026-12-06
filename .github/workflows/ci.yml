@@ -144,9 +144,13 @@ jobs:
           docker compose -f compose.dokploy.yaml run --rm --no-deps -T bot python - <<'PY'
           import asyncio
           from contextlib import nullcontext
+          from os import environ
           from pathlib import Path
+          from tempfile import TemporaryFile
           from types import SimpleNamespace
           from unittest.mock import AsyncMock
+
+          from faster_whisper import WhisperModel
 
           import master_kassa.bot.__main__
           from master_kassa.bot import master
@@ -154,6 +158,9 @@ jobs:
           from master_kassa.services.request_limits import ExpensiveRequests
 
           ToolArguments(Path("docs/mcp_write_contract.json"))
+          assert callable(WhisperModel)
+          with TemporaryFile(dir=environ["HF_HOME"]):
+              pass
 
           async def download(voice, destination, *, seek):
               assert Path("/tmp") in Path(destination.raw.name).parents

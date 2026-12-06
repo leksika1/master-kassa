@@ -48,9 +48,12 @@ services:
       MCP_MODE: ${MCP_MODE:?Set MCP_MODE=real in Dokploy}
     stop_grace_period: 2m
     restart: unless-stopped
+    volumes:
+      - whisper_models:/var/cache/master-kassa/huggingface
     depends_on:
       migrations:
         condition: service_completed_successfully
 
 volumes:
   postgres_data:
+  whisper_models:

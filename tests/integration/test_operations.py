@@ -93,6 +93,7 @@ async def test_getme_failure_does_not_prevent_financial_polling(monkeypatch, cor
     stopping = asyncio.Event()
     telegram_called = asyncio.Event()
     finance = asyncio.Event()
+    warmed = asyncio.Event()
     bot = Bot("999:test")
     settings = Settings(_env_file=None, database_url="sqlite+aiosqlite://",
                         master_tg_ids=[1], telegram_bot_token="999:test", mcp_mode="fake")
@@ -106,6 +107,9 @@ async def test_getme_failure_does_not_prevent_financial_polling(monkeypatch, cor
         await telegram_called.wait()
         finance.set()
         await asyncio.Future()
+
+    async def warm_up(stt):
+        warmed.set()
 
     @contextmanager
     def capture_shutdown(stop_event):
@@ -129,9 +133,12 @@ async def test_getme_failure_does_not_prevent_financial_polling(monkeypatch, cor
     monkeypatch.setattr(bot_app, "build_runtime", build_runtime)
     monkeypatch.setattr(bot_app, "shutdown_signals", capture_shutdown)
     monkeypatch.setattr(bot_app, "start_runtime_tasks", lambda *args: [asyncio.create_task(financial_polling())])
+    monkeypatch.setattr(bot_app.LocalWhisper, "warm_up", warm_up)
     main = asyncio.create_task(bot_app.main())
     try:
         await asyncio.wait_for(finance.wait(), 2)
+        await asyncio.wait_for(warmed.wait(), 2)
+        assert not main.done()
     finally:
         stopping.set()
         await asyncio.wait_for(main, 2)
@@ -224,6 +231,7 @@ def test_dokploy_compose_hardens_app_and_requires_production_mode():
     assert bot["environment"]["PRODUCTION"] == "true"
     assert bot["environment"]["MCP_MODE"].startswith("${MCP_MODE:?")
     assert bot["stop_grace_period"] == "2m"
+    assert bot["volumes"] == ["whisper_models:/var/cache/master-kassa/huggingface"]
     for service in (bot, services["migrations"]):
         assert service["read_only"]
         assert service["cap_drop"] == ["ALL"]

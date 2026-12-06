@@ -1,3 +1,4 @@
+import os
 from datetime import time
 from pathlib import Path
 from typing import Annotated, Literal
@@ -6,6 +7,10 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import URL
+
+
+def available_cpu_count() -> int:
+    return getattr(os, "process_cpu_count", os.cpu_count)() or 1
 
 
 class Settings(BaseSettings):
@@ -42,7 +47,9 @@ class Settings(BaseSettings):
     stt_api_key: SecretStr | None = None
     stt_model: str | None = None
     stt_device: Literal["cpu", "cuda", "auto"] = "cpu"
-    stt_compute_type: str = "default"
+    stt_compute_type: str = "int8"
+    stt_cpu_threads: int = Field(default_factory=available_cpu_count, ge=1)
+    stt_timeout_seconds: float = Field(default=30, gt=0, le=120)
     poll_seconds: float = Field(default=5, gt=0)
     reminder_hours: float = Field(default=24, gt=0)
     owner_digest_enabled: bool = False
