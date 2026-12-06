@@ -9,6 +9,8 @@ items:
     name: "Диагностика устройства"
     synonyms: ["найти неисправность", "диагностика телефона"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1200.00"
     vat_code: 1
     payment_subject: service
@@ -18,6 +20,8 @@ items:
     name: "Замена дисплейного модуля"
     synonyms: ["экран работа", "поменять дисплей", "замена экрана"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "2600.00"
     vat_code: 1
     payment_subject: service
@@ -26,6 +30,8 @@ items:
     name: "Дисплейный модуль базовой модели"
     synonyms: ["дисплей модуль", "экран деталь"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "6200.00"
     vat_code: 1
     payment_subject: commodity
@@ -34,6 +40,8 @@ items:
     name: "Замена аккумулятора"
     synonyms: ["поменять батарею", "замена батарейки"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1700.00"
     vat_code: 1
     payment_subject: service
@@ -42,6 +50,8 @@ items:
     name: "Аккумулятор для смартфона"
     synonyms: ["акб телефона", "батарея деталь"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "2600.00"
     vat_code: 1
     payment_subject: commodity
@@ -50,6 +60,8 @@ items:
     name: "Очистка устройства от загрязнений"
     synonyms: ["почистить телефон", "продувка"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1100.00"
     vat_code: 1
     payment_subject: service
@@ -58,6 +70,8 @@ items:
     name: "Замена разъёма зарядки"
     synonyms: ["гнездо зарядки", "не заряжается разъём", "замена usb"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "2800.00"
     vat_code: 1
     payment_subject: service
@@ -66,6 +80,8 @@ items:
     name: "Разъём USB-C"
     synonyms: ["разъем деталь", "порт тайп си"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "800.00"
     vat_code: 1
     payment_subject: commodity
@@ -74,6 +90,8 @@ items:
     name: "Замена динамика смартфона"
     synonyms: ["поменять динамик", "хрипит динамик"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1700.00"
     vat_code: 1
     payment_subject: service
@@ -82,6 +100,8 @@ items:
     name: "Замена камеры смартфона"
     synonyms: ["камера работа", "поменять камеру"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1900.00"
     vat_code: 1
     payment_subject: service
@@ -90,6 +110,8 @@ items:
     name: "Замена задней крышки"
     synonyms: ["заднее стекло", "поменять крышку"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "2300.00"
     vat_code: 1
     payment_subject: service
@@ -98,6 +120,8 @@ items:
     name: "Очистка после попадания жидкости"
     synonyms: ["чистка после воды", "залитик"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "3200.00"
     vat_code: 1
     payment_subject: service
@@ -106,6 +130,8 @@ items:
     name: "Чистка ноутбука и замена термопасты"
     synonyms: ["ноут греется", "термопаста ноутбук"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "3400.00"
     vat_code: 1
     payment_subject: service
@@ -114,6 +140,8 @@ items:
     name: "Установка SSD в ноутбук"
     synonyms: ["поставить ссд", "замена накопителя"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1700.00"
     vat_code: 1
     payment_subject: service
@@ -122,6 +150,8 @@ items:
     name: "Ремонт платы, нормо-час"
     synonyms: ["пайка час", "работа с платой"]
     unit: "н/ч"
+    min_quantity: 0.25
+    max_quantity: 24
     price: "2800.00"
     vat_code: 1
     payment_subject: service

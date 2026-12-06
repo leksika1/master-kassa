@@ -13,6 +13,7 @@ from .claim_tools import READ_TOOLS, ClaimTools
 REFUNDS = {"refund_full", "refund_partial"}
 MAX_TURNS = 9
 MAX_CALLS = 20
+INVESTIGATION_DEADLINE = 90
 MONEY_IN_TEXT = re.compile(r"(?:[₽$€]|\d[\d\s.,]*(?:руб|rub\b|коп))", re.IGNORECASE)
 
 
@@ -27,8 +28,8 @@ class Proposal(BaseModel):
     payment_ref: int | None
     line_indexes: list[int] = Field(max_length=100)
     warranty_category: str | None
-    owner_text: str = Field(min_length=1, max_length=500)
-    client_text: str = Field(min_length=1, max_length=500)
+    owner_text: str | None = Field(default=None, exclude=True, max_length=500)
+    client_text: str | None = Field(default=None, exclude=True, max_length=500)
 
     @model_validator(mode="after")
     def check_selection(self):
@@ -38,7 +39,7 @@ class Proposal(BaseModel):
             raise ValueError("Only a partial refund specifies receipt indexes")
         if len(set(self.line_indexes)) != len(self.line_indexes):
             raise ValueError("Repeated receipt indexes")
-        if any(MONEY_IN_TEXT.search(text) for text in (self.owner_text, self.client_text)):
+        if any(text and MONEY_IN_TEXT.search(text) for text in (self.owner_text, self.client_text)):
             raise ValueError("Explanations cannot specify a monetary amount")
         return self
 
@@ -74,9 +75,9 @@ class Investigation:
         if self.chat is None:
             raise InvestigationUnavailable("No tool-calling provider configured")
         try:
-            async with asyncio.timeout(90):
+            async with asyncio.timeout(INVESTIGATION_DEADLINE):
                 return await self._run(complaint, tools)
-        except (ValueError, KeyError, TypeError, TimeoutError):
+        except (ValueError, KeyError, TypeError, TimeoutError, RecursionError):
             raise InvestigationUnavailable("Investigation did not return a usable proposal") from None
 
     async def _run(self, complaint: str, tools: ClaimTools) -> Proposal:

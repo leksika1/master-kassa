@@ -49,7 +49,7 @@ class SharedChatStub:
         self.completions = []
         self.tool_rounds = []
 
-    async def complete(self, system, request, schema):
+    async def complete(self, system, request, schema, **options):
         self.completions.append(json.loads(request))
         if schema == ESTIMATE_SCHEMA:
             return json.dumps({"items": [{

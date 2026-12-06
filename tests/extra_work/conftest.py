@@ -28,7 +28,7 @@ class StubLLM:
         self.responses = deque()
         self.requests = []
 
-    async def complete(self, system, request, schema):
+    async def complete(self, system, request, schema, **options):
         self.requests.append((system, json.loads(request), schema))
         value = self.responses.popleft()
         if isinstance(value, Exception):

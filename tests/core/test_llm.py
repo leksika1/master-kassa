@@ -10,7 +10,7 @@ class Stub:
     def __init__(self, value):
         self.value = value
 
-    async def complete(self, system, request, schema):
+    async def complete(self, system, request, schema, **options):
         self.catalog = json.loads(request)["catalog"]
         assert "prices" in system
         assert schema["properties"]["items"]["items"]["additionalProperties"] is False
@@ -48,3 +48,9 @@ async def test_offline_synonyms_quantities_and_unmatched(core_catalog):
         ("PUMP", Decimal(1)), ("OIL_5W30", Decimal("4.5")),
     ]
     assert result.unmatched == ["послушать свист"]
+
+
+async def test_unmatched_prose_must_come_from_the_transcript(core_catalog):
+    stub = Stub({**output(), "unmatched": ["Заменить за 99999 ₽."]})
+    with pytest.raises(EstimateParseError):
+        await EstimateParser(stub).parse("масло 4,5 л", core_catalog)

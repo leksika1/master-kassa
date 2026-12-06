@@ -9,6 +9,8 @@ items:
     name: "Компьютерная диагностика автомобиля"
     synonyms: ["компьютерная диагностика", "прочитать ошибки"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1800.00"
     vat_code: 1
     payment_subject: service
@@ -18,6 +20,8 @@ items:
     name: "Замена масла в двигателе"
     synonyms: ["поменять масло", "замена масла"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1600.00"
     vat_code: 1
     payment_subject: service
@@ -26,6 +30,8 @@ items:
     name: "Масло моторное 5W-30"
     synonyms: ["масло", "пять вэ тридцать", "моторное масло"]
     unit: "л"
+    min_quantity: 0.1
+    max_quantity: 15
     price: "1150.00"
     vat_code: 1
     payment_subject: commodity
@@ -34,6 +40,8 @@ items:
     name: "Фильтр масляный"
     synonyms: ["масляный фильтр", "фильтр масла"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "720.00"
     vat_code: 1
     payment_subject: commodity
@@ -42,6 +50,8 @@ items:
     name: "Фильтр воздушный двигателя"
     synonyms: ["воздушник", "воздушный фильтр"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "1050.00"
     vat_code: 1
     payment_subject: commodity
@@ -50,6 +60,8 @@ items:
     name: "Фильтр салона"
     synonyms: ["салонник", "салонный фильтр"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "1300.00"
     vat_code: 1
     payment_subject: commodity
@@ -58,6 +70,8 @@ items:
     name: "Фильтр топливный"
     synonyms: ["топливный фильтр", "фильтр топлива"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "1800.00"
     vat_code: 1
     payment_subject: commodity
@@ -66,6 +80,8 @@ items:
     name: "Комплект тормозных колодок передней оси"
     synonyms: ["колодки перед", "передние колодки"]
     unit: "комплект"
+    min_quantity: 1
+    max_quantity: 2
     price: "4600.00"
     vat_code: 1
     payment_subject: commodity
@@ -74,6 +90,8 @@ items:
     name: "Комплект тормозных колодок задней оси"
     synonyms: ["колодки зад", "задние колодки"]
     unit: "комплект"
+    min_quantity: 1
+    max_quantity: 2
     price: "4200.00"
     vat_code: 1
     payment_subject: commodity
@@ -82,6 +100,8 @@ items:
     name: "Замена передних тормозных колодок"
     synonyms: ["передние колодки работа", "поменять передние колодки"]
     unit: "ось"
+    min_quantity: 1
+    max_quantity: 2
     price: "2000.00"
     vat_code: 1
     payment_subject: service
@@ -90,6 +110,8 @@ items:
     name: "Замена задних тормозных колодок"
     synonyms: ["задние колодки работа", "поменять задние колодки"]
     unit: "ось"
+    min_quantity: 1
+    max_quantity: 2
     price: "2300.00"
     vat_code: 1
     payment_subject: service
@@ -98,6 +120,8 @@ items:
     name: "Тормозной диск передний"
     synonyms: ["передний тормозной диск", "тормозные диски перед"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "4000.00"
     vat_code: 1
     payment_subject: commodity
@@ -106,6 +130,8 @@ items:
     name: "Замена тормозных дисков на одной оси"
     synonyms: ["поменять тормозные диски", "снять диски"]
     unit: "ось"
+    min_quantity: 1
+    max_quantity: 2
     price: "3200.00"
     vat_code: 1
     payment_subject: service
@@ -114,6 +140,8 @@ items:
     name: "Замена тормозной жидкости"
     synonyms: ["тормозуха", "прокачать тормоза"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "2500.00"
     vat_code: 1
     payment_subject: service
@@ -122,6 +150,8 @@ items:
     name: "Насос охлаждающей жидкости"
     synonyms: ["помпа", "помпа течёт", "водяной насос"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "4900.00"
     vat_code: 1
     payment_subject: commodity
@@ -130,6 +160,8 @@ items:
     name: "Замена насоса охлаждающей жидкости"
     synonyms: ["сменить помпу", "замена помпы"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "5600.00"
     vat_code: 1
     payment_subject: service
@@ -138,6 +170,8 @@ items:
     name: "Комплект ремня ГРМ с роликами"
     synonyms: ["комплект грм", "ремень грм и ролики"]
     unit: "комплект"
+    min_quantity: 1
+    max_quantity: 2
     price: "8500.00"
     vat_code: 1
     payment_subject: commodity
@@ -146,6 +180,8 @@ items:
     name: "Замена ремня ГРМ"
     synonyms: ["поменять ремень грм", "замена грм"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "9000.00"
     vat_code: 1
     payment_subject: service
@@ -154,6 +190,8 @@ items:
     name: "Проверка и регулировка углов установки колёс"
     synonyms: ["развал", "сход-развал", "развал-схождение"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 2
     price: "3900.00"
     vat_code: 1
     payment_subject: service
@@ -162,6 +200,8 @@ items:
     name: "Слесарные работы, нормо-час"
     synonyms: ["нормо-час", "нормчас", "час слесарных работ"]
     unit: "н/ч"
+    min_quantity: 0.25
+    max_quantity: 24
     price: "2400.00"
     vat_code: 1
     payment_subject: service
@@ -170,6 +210,8 @@ items:
     name: "Антифриз G12+"
     synonyms: ["антифриз", "охлаждайка"]
     unit: "л"
+    min_quantity: 0.1
+    max_quantity: 15
     price: "700.00"
     vat_code: 1
     payment_subject: commodity
@@ -178,6 +220,8 @@ items:
     name: "Замена охлаждающей жидкости"
     synonyms: ["замена антифриза", "слить и залить антифриз"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "2400.00"
     vat_code: 1
     payment_subject: service
@@ -186,6 +230,8 @@ items:
     name: "Свеча зажигания"
     synonyms: ["свечи", "свеча зажигания"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "950.00"
     vat_code: 1
     payment_subject: commodity
@@ -194,6 +240,8 @@ items:
     name: "Замена свечей зажигания"
     synonyms: ["поменять свечи", "замена свечей"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "1900.00"
     vat_code: 1
     payment_subject: service
@@ -202,6 +250,8 @@ items:
     name: "Стойка стабилизатора"
     synonyms: ["косточка", "стойка стаба"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "1600.00"
     vat_code: 1
     payment_subject: commodity
@@ -210,6 +260,8 @@ items:
     name: "Замена стойки стабилизатора"
     synonyms: ["сменить стойку стаба", "замена косточки"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "1300.00"
     vat_code: 1
     payment_subject: service
@@ -218,6 +270,8 @@ items:
     name: "Замена ступичного подшипника"
     synonyms: ["подшипник ступицы работа", "поменять ступичный"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "4100.00"
     vat_code: 1
     payment_subject: service
@@ -226,6 +280,8 @@ items:
     name: "Балансировка колеса"
     synonyms: ["отбалансировать", "балансировка"]
     unit: "шт"
+    min_quantity: 1
+    max_quantity: 8
     price: "650.00"
     vat_code: 1
     payment_subject: service
@@ -234,6 +290,8 @@ items:
     name: "Обслуживание кондиционера"
     synonyms: ["заправить кондиционер", "заправка кондея"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "4200.00"
     vat_code: 1
     payment_subject: service
@@ -242,6 +300,8 @@ items:
     name: "Проверка аккумулятора под нагрузкой"
     synonyms: ["тест акб", "нагрузочная вилка"]
     unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
     price: "850.00"
     vat_code: 1
     payment_subject: service
