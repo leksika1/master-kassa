@@ -1,9 +1,11 @@
 import asyncio
 import json
+import logging
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -51,7 +53,7 @@ async def test_owner_examples(seed, stub_chat, at, question, tool, arguments, me
     for segment in key.split("."):
         fact = fact[segment]
     assert fact == value
-    assert answer == result["metrics"][metric_id]
+    assert metric_id in result["metrics"]
     assert expected in answer
     assert tool in {entry["function"]["name"] for entry in schema}
 
@@ -198,3 +200,44 @@ async def test_openai_compatible_adapter_sends_tool_schema_and_redacts_messages(
     assert sent["tool_choice"] == "auto" and sent["tools"] == schema
     assert sent["messages"][0]["content"] == "[redacted]"
     assert json.loads(sent["messages"][1]["content"]) == {"summary": "[redacted]"}
+
+
+@pytest.mark.parametrize(("tool", "arguments", "metric", "private"), [
+    ("unpaid", {"older_than_days": 3}, "debtors_and_link_statuses", "Борис"),
+    ("revenue", {**DECEMBER, "group_by": "master"}, "reconciliation_breakdown", "Мастер 44"),
+    ("refunds_by_reason", DECEMBER, "summary", "Гарантия"),
+])
+async def test_owner_reports_keep_personal_details_in_local_rendering(seed, stub_chat, at, tool, arguments, metric, private):
+    metric_id = f"m1.{metric}"
+    chat = stub_chat(use(tool, arguments), Turn(json.dumps({"metrics": [metric_id]})))
+    answer = await OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat)).answer(101, "Покажи отчёт", at=at)
+    payload = json.loads(chat.requests[-1][0][-1]["content"])
+    assert private in answer
+    assert private not in json.dumps(payload, ensure_ascii=False)
+    if tool == "revenue":
+        assert all(group.get("group") not in {44, 45} for bucket in payload["data"]["by_time"].values()
+                   for group in bucket.get("groups", ()))
+
+
+async def test_sdk_debug_does_not_record_request_body(monkeypatch, caplog):
+    import master_kassa.llm.client as module
+
+    messages = []
+
+    async def respond(request):
+        messages.extend(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    monkeypatch.setattr(module, "openai_http_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    monkeypatch.setenv("OPENAI_LOG", "debug")
+    with caplog.at_level(logging.DEBUG, logger="openai._base_client"):
+        client = module.ChatCompletions(SecretStr("private-api-key"), "https://model.invalid", "test")
+        try:
+            assert await client.complete("Answer", "unique-private-request contact@example.invalid", {}) == "{}"
+            assert await client.complete("Answer", "4111111111111111", {}) == "{}"
+        finally:
+            await client.close()
+    assert "unique-private-request" not in caplog.text
+    assert "contact@example.invalid" not in caplog.text
+    assert "private-api-key" not in caplog.text
+    assert messages[-1]["content"] == "[redacted]"

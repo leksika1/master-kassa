@@ -1,7 +1,7 @@
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, func, literal, select
+from sqlalchemy import func, select
 
 from master_kassa.bot.texts import money, moneyless
 from master_kassa.db.models import (
@@ -157,7 +157,8 @@ class ExtraWork:
             method = await Billing._method(session, client.id)
         generated = None
         if draft.details.get("parent") or method is None or not balance.covers(draft.amount):
-            generated = await self.writer.write(draft.details["finding"], lines, draft.amount, balance.available)
+            with self.orders.expensive.admit(action.actor):
+                generated = await self.writer.write(draft.details["finding"], lines, draft.amount, balance.available)
 
         async with self.sessions.begin() as session:
             order = await self.orders.master_order(session, order_id, action.actor)
@@ -272,9 +273,9 @@ class ExtraWork:
             self._check_offer(await session.get(Approval, draft_id), version)
             return notice.work_order_id, draft_id, version
 
-    @staticmethod
-    async def _reply_recorded(session, action):
-        return await session.scalar(select(Approval.id).where(
+    async def _reply_recorded(self, session, action):
+        return await session.scalar(select(Approval.id).join(WorkOrder).where(
+            WorkOrder.business_id == self.orders.business_id,
             Approval.type == ConsentType.CLIENT_EXTRA, Approval.actor_tg_id == action.actor,
             Approval.event_key == action.event_key,
         ).limit(1)) is not None
@@ -294,14 +295,15 @@ class ExtraWork:
                     return "repeated"
                 self._check_offer(draft, version)
                 lines = {row.id: snapshot(row) for row in await self._rows(session, order, draft)}
-            classified = await self.classifier.classify(action.text, lines)
+            with self.orders.expensive.admit(action.actor):
+                classified = await self.classifier.classify(action.text, lines)
         label = choice or (classified.label if classified else "unclear")
         issue = False
         async with self.sessions.begin() as session:
-            # Private Telegram chats share the actor ID across all the client's orders.
-            # SQLite serializes writes with BEGIN IMMEDIATE. PostgreSQL locks this chat explicitly.
+            # Serialize replies for the same Telegram chat inside this business.
             if session.get_bind().dialect.name == "postgresql":
-                await session.execute(select(func.pg_advisory_xact_lock(literal(action.actor, type_=BigInteger))))
+                key = f"extra_reply:{self.orders.business_id}:{action.actor}"
+                await session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
             order, client = await self.orders.client_order(session, order_id, action.actor)
             self._open(order)
             draft = await self._get_draft(session, order, draft_id)
@@ -440,7 +442,9 @@ class ExtraWork:
         async with self.sessions.begin() as session:
             order = await self.orders.master_order(session, order_id, actor)
             self._open(order)
-            await self._question(session, order, question_id)
+            question = await self._question(session, order, question_id)
+            if await approval_for_event(session, order.id, ANSWER, f"question:{question.id}"):
+                raise FlowError("На этот вопрос уже ответили.")
 
     @staticmethod
     async def _question(session, order, question_id):
@@ -456,13 +460,14 @@ class ExtraWork:
             self._open(order)
             question = await self._question(session, order, question_id)
             if await approval_for_event(session, order.id, ANSWER, f"question:{question.id}"):
-                return
+                return False
             answer = from_action(order, replace(action, event_key=f"question:{question.id}"), ANSWER,
                                  Purpose.EXTRA, question.amount, question_id=question.id)
             session.add(answer)
             await tell(session, order, question.actor_tg_id, f"answer:{question.id}",
                        f"Мастер ответил по допработам\n{action.text}")
             audit(session, order, "question_answered")
+        return True
 
     @staticmethod
     async def _ready(session, order, draft):

@@ -75,7 +75,7 @@ async def test_unknown_or_interrupted_digest_does_not_resend(seed, at, error, ev
     async with seed.sessions() as session:
         rows = list(await session.scalars(select(AuditLog).order_by(AuditLog.id)))
     assert rows[0].tool == ATTEMPT and rows[-1].tool == event
-    assert all(entry.reason.endswith(at.date().isoformat()) for entry in rows)
+    assert all(str(101) not in entry.reason for entry in rows)
 
 
 @pytest.mark.parametrize("connection_refused", [True, False])
@@ -151,6 +151,70 @@ async def test_second_scheduler_does_not_send_while_first_delivery_is_in_flight(
         await task
 
 
+async def test_voice_limit_uses_stream_bytes_without_file_size(seed):
+    from unittest.mock import AsyncMock
+
+    from master_kassa.bot.owner_qa import voice_question
+    from master_kassa.services.orders import FlowError
+
+    async def download(source, destination, **kwargs):
+        audio = b"x" * 19_000_001
+        if hasattr(destination, "write"):
+            destination.write(audio[:-1])
+            destination.write(audio[-1:])
+        else:
+            destination.write_bytes(audio)
+
+    message = SimpleNamespace(from_user=SimpleNamespace(id=101), voice=SimpleNamespace(duration=60, file_size=None))
+    qa = OwnerQA(seed.analytics, seed.provider, None)
+    stt = SimpleNamespace(transcribe=AsyncMock(return_value="текст"))
+    with pytest.raises(FlowError, match="4 минут"):
+        await voice_question(message, SimpleNamespace(download=download), SimpleNamespace(stt=stt), qa)
+    stt.transcribe.assert_not_awaited()
+
+
+async def test_voice_admission_precedes_download_and_caps_concurrency(seed):
+    from unittest.mock import AsyncMock
+
+    from master_kassa.bot.owner_qa import voice_question
+    from master_kassa.services.request_limits import ExpensiveRequests, RequestLimitError
+
+    async with seed.sessions.begin() as session:
+        business = await session.get(Business, seed.analytics.business_id)
+        business.owner_tg_ids = [101, 102, 103]
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def download(voice, destination, **kwargs):
+        started.set()
+        await resume.wait()
+        destination.write(b"voice")
+
+    def message(actor):
+        return SimpleNamespace(from_user=SimpleNamespace(id=actor), answer=AsyncMock(),
+                               voice=SimpleNamespace(duration=60, file_size=None))
+
+    bot = SimpleNamespace(download=AsyncMock(side_effect=download))
+    runtime = SimpleNamespace(stt=SimpleNamespace(transcribe=AsyncMock(return_value="текст")))
+    qa = OwnerQA(seed.analytics, seed.provider, None,
+                 expensive=ExpensiveRequests(per_user=2, per_business=3, parallel=1))
+    first = asyncio.create_task(voice_question(message(101), bot, runtime, qa))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        with pytest.raises(RequestLimitError, match="слишком много"):
+            await voice_question(message(102), bot, runtime, qa)
+        assert bot.download.await_count == 1
+    finally:
+        resume.set()
+        await first
+    await voice_question(message(101), bot, runtime, qa)
+    with pytest.raises(RequestLimitError, match="часто"):
+        await voice_question(message(101), bot, runtime, qa)
+    await voice_question(message(102), bot, runtime, qa)
+    with pytest.raises(RequestLimitError, match="часто"):
+        await voice_question(message(103), bot, runtime, qa)
+    assert bot.download.await_count == runtime.stt.transcribe.await_count == 3
+
+
 def test_digest_setting_defaults_and_time_validation():
     settings = Settings(_env_file=None)
     assert settings.owner_digest_enabled is False
@@ -190,7 +254,7 @@ async def test_bot_dispatches_text_voice_and_commands_only_for_owner(seed, stub_
 
         async def download(self, source, destination, **kwargs):
             downloads.append(source.file_id)
-            destination.write_bytes(b"voice")
+            destination.write(b"voice")
 
     class SttStub:
         async def transcribe(self, audio):

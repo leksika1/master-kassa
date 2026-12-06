@@ -25,6 +25,7 @@ from master_kassa.services.extra_work import ExtraWork
 from master_kassa.services.extra_work_payments import ExtraWorkGuard, ExtraWorkPoller
 from master_kassa.services.orders import FlowError, Orders, bootstrap
 from master_kassa.services.refunds import Refunds, refund_lines
+from master_kassa.services.request_limits import ExpensiveRequests
 from master_kassa.workers.poller import RESERVATION_TIMEOUT
 
 pytestmark = pytest.mark.postgres
@@ -273,6 +274,8 @@ async def test_extra_approvals_and_completion_share_remaining_limit(shop, action
 
 
 async def test_parallel_refunds_respect_payment_total_and_already_refunded_lines(shop, action, monkeypatch):
+    # Admit all test claims so the race is decided by the refund guard.
+    shop.orders.expensive = ExpensiveRequests(per_user=ATTEMPTS + 3)
     payment = await paid_final(shop, action)
     claims = [await prepare_claim(shop, action, payment, [i % 3]) for i in range(ATTEMPTS)]
     over_balance = await prepare_claim(shop, action, payment, [0, 1, 2])

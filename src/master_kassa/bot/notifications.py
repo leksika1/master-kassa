@@ -6,7 +6,8 @@ from decimal import Decimal
 from aiogram.exceptions import TelegramRetryAfter
 from sqlalchemy import select
 
-from master_kassa.db.models import Notification, PaymentOp, WorkOrder, now, utc
+from master_kassa.db.models import Business, Client, Notification, PaymentOp, WorkOrder, now, utc
+from master_kassa.db.repositories import REFUND_NOTICES, notice_role
 from master_kassa.domain.states import OperationStatus, Purpose
 from master_kassa.services.claims import claim_resolution_text
 from master_kassa.services.extra_work import NOTICE
@@ -167,15 +168,20 @@ class Delivery:
     async def tick(self):
         for _ in range(50):
             async with self.sessions.begin() as session:
-                event = await session.scalar(select(Notification).join(
+                row = (await session.execute(select(Notification, WorkOrder, Business, Client.tg_id).join(
                     WorkOrder, WorkOrder.id == Notification.work_order_id
+                ).join(Business, Business.id == WorkOrder.business_id).join(Client, Client.id == WorkOrder.client_id
                 ).where(
                     Notification.delivered_at.is_(None), Notification.next_attempt_at <= now(),
                     Notification.delivery_uncertain_at.is_(None),
                     WorkOrder.business_id == self.business_id,
-                ).order_by(Notification.id).limit(1).with_for_update(skip_locked=True, of=Notification))
-                if event is None:
+                ).order_by(Notification.id).limit(1).with_for_update(skip_locked=True, of=Notification))).first()
+                if row is None:
                     return
+                event, order, business, client_tg_id = row
+                if not self._authorized(event, order, business, client_tg_id):
+                    event.delivered_at = now()
+                    continue
                 if event.kind in {"checkout", "reminder"}:
                     operation = await session.get(PaymentOp, event.data["operation_id"])
                     if operation.status != OperationStatus.PENDING:
@@ -229,3 +235,18 @@ class Delivery:
             event = await session.get(Notification, event_id, with_for_update=True)
             event.delivery_uncertain_at = None
             event.next_attempt_at = now() + delay
+
+    @staticmethod
+    def _authorized(event, order, business, client_tg_id):
+        role = event.recipient_role
+        if role is None:
+            # Existing queue rows predate recipient roles. Refund notices were sent to both roles.
+            suffix = event.key.split(":", 2)[-1]
+            role = notice_role(event.kind, suffix)
+            if event.kind in REFUND_NOTICES:
+                role = "client" if event.recipient == client_tg_id else "owner"
+        if role == "owner":
+            return event.recipient in business.owner_tg_ids
+        if role == "master":
+            return event.recipient == order.master_tg_id and event.recipient in business.master_tg_ids
+        return role == "client" and event.recipient == client_tg_id

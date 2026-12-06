@@ -1,5 +1,6 @@
 import asyncio
 import re
+from contextlib import ExitStack
 from dataclasses import replace
 from decimal import Decimal
 
@@ -10,6 +11,7 @@ from master_kassa.db.repositories import approval_for_event, locked_order, notif
 from master_kassa.domain.states import ConsentType, OperationStatus, Purpose
 from master_kassa.llm.claim_tools import ClaimTools
 from master_kassa.llm.investigation import INVESTIGATION_DEADLINE, REFUNDS, InvestigationUnavailable
+from master_kassa.llm.privacy import redact_personal_data
 from master_kassa.rules.consent import from_action
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import RulesGuard
@@ -87,26 +89,29 @@ class Claims:
         action = replace(action, text=complaint)
         review = {"state": "review", "version": 1, "decision": "review",
                   "owner_text": "Данных для предложения недостаточно. Проверьте обращение вручную."}
-        async with self.sessions.begin() as session:
-            # One Telegram message can open only one claim, even with concurrent order selections.
-            business = await session.get(Business, self.orders.business_id, with_for_update=True)
-            order, _ = await self.orders.client_order(session, order_id, action.actor)
-            existing = await self._by_message(session, action, order_id)
-            if existing:
-                return existing.id
-            if not business.owner_tg_ids:
-                raise FlowError("Приём претензий пока недоступен. Обратитесь в сервис.")
-            claim = from_action(order, action, CLAIM, Purpose.REFUND, None)
-            claim.details = review
-            session.add(claim)
-            await session.flush()
+        with ExitStack() as admission:
+            async with self.sessions.begin() as session:
+                # One Telegram message can open only one claim, even with concurrent order selections.
+                business = await session.get(Business, self.orders.business_id, with_for_update=True)
+                order, client = await self.orders.client_order(session, order_id, action.actor)
+                existing = await self._by_message(session, action, order_id)
+                if existing:
+                    return existing.id
+                if not business.owner_tg_ids:
+                    raise FlowError("Приём претензий пока недоступен. Обратитесь в сервис.")
+                admission.enter_context(self.orders.expensive.admit(action.actor))
+                model_text = redact_personal_data(complaint, (client.name, client.email, client.phone))
+                claim = from_action(order, action, CLAIM, Purpose.REFUND, None)
+                claim.details = review
+                session.add(claim)
+                await session.flush()
 
-        tools = ClaimTools(self.refunds.guard, self.orders.business_id, order_id, self.catalog, utc(claim.created_at))
-        try:
-            async with asyncio.timeout(INVESTIGATION_DEADLINE):
-                details = await self._investigate(complaint, tools)
-        except (InvestigationUnavailable, TimeoutError):
-            details = review
+            tools = ClaimTools(self.refunds.guard, self.orders.business_id, order_id, self.catalog, utc(claim.created_at))
+            try:
+                async with asyncio.timeout(INVESTIGATION_DEADLINE):
+                    details = await self._investigate(model_text, tools)
+            except (InvestigationUnavailable, TimeoutError):
+                details = review
 
         async with self.sessions.begin() as session:
             order = await locked_order(session, order_id)

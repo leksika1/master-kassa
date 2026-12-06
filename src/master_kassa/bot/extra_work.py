@@ -1,6 +1,3 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -17,6 +14,7 @@ from .common import action_of, message_action, send_long
 from .keyboards import Action, button, keyboard
 from .notifications import render as extra_renderer
 from .texts import money
+from .voice import transcribe_voice
 
 
 def register_extra_work(dispatcher, billing, chat):
@@ -72,17 +70,18 @@ async def show_proposal(message, state, extra, action):
 
 
 async def finding_text(message: Message, state: FSMContext, extra):
-    await show_proposal(message, state, extra, message_action(message, message.text))
+    with extra.orders.expensive.admit(message.from_user.id):
+        await show_proposal(message, state, extra, message_action(message, message.text))
 
 
 async def finding_voice(message: Message, state: FSMContext, bot: Bot, runtime, extra):
-    if message.voice.duration > 240 or (message.voice.file_size or 0) > 19_000_000:
-        raise FlowError("Пришлите запись до 4 минут или опишите работы текстом.")
-    with TemporaryDirectory(prefix="master-kassa-extra-") as directory:
-        path = Path(directory) / "finding.ogg"
-        await bot.download(message.voice, destination=path)
-        transcript = await runtime.stt.transcribe(path)
-    await show_proposal(message, state, extra, message_action(message, transcript))
+    actor = message.from_user.id
+    order_id = (await state.get_data())["order_id"]
+    async with runtime.orders.sessions.begin() as session:
+        await runtime.orders.master_order(session, order_id, actor)
+    with runtime.orders.expensive.admit(actor):
+        transcript = await transcribe_voice(bot, message.voice, runtime.stt)
+        await show_proposal(message, state, extra, message_action(message, transcript))
 
 
 async def new_extra(callback: CallbackQuery, callback_data: Action, state: FSMContext, runtime):
@@ -185,17 +184,21 @@ async def reply_to_offer(message: Message):
 async def ask_master(callback: CallbackQuery, callback_data: Action, state: FSMContext, extra):
     question_id = int(callback_data.arg)
     await extra.check_question(callback_data.order, question_id, callback.from_user.id)
-    await state.set_state(ExtraInput.answer)
-    await state.set_data({"order_id": callback_data.order, "question_id": question_id})
     await callback.answer()
-    await callback.message.answer("Напишите ответ клиенту.")
+    sent = await callback.message.answer("Напишите ответ клиенту в ответ на это сообщение.", reply_markup=ForceReply())
+    await state.set_data({"order_id": callback_data.order, "question_id": question_id,
+                          "prompt_id": sent.message_id})
+    await state.set_state(ExtraInput.answer)
 
 
 async def master_answer(message: Message, state: FSMContext, extra):
     data = await state.get_data()
-    await extra.answer(data["order_id"], data["question_id"], message_action(message, message.text))
+    if not message.reply_to_message or message.reply_to_message.message_id != data.get("prompt_id"):
+        await message.answer("Ответьте на сообщение бота с просьбой написать ответ клиенту.")
+        return
+    sent = await extra.answer(data["order_id"], data["question_id"], message_action(message, message.text))
     await state.clear()
-    await message.answer("Ответ отправлен клиенту.")
+    await message.answer("Ответ отправлен клиенту." if sent else "На этот вопрос уже ответили.")
 
 
 def build_router():

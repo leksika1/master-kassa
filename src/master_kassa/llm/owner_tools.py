@@ -139,6 +139,19 @@ class OwnerTools:
             "name": name, "description": tool.description, "parameters": tool.parameters.model_json_schema(),
         }} for name, tool in self._tools.items()]
 
+    @staticmethod
+    def model_data(name: str, data: dict) -> dict:
+        if name == "unpaid":
+            return {key: value for key, value in data.items() if key != "orders"}
+        if name == "refunds_by_reason":
+            return {key: value for key, value in data.items() if key != "reasons"}
+        if name == "revenue":
+            return {"by_time": {
+                key: {field: value for field, value in bucket.items() if field != "groups"}
+                for key, bucket in data["by_time"].items()
+            }}
+        return data
+
     async def _audit(self, name: str, allowed: bool, reason: str) -> None:
         async with self.sessions.begin() as session:
             session.add(AuditLog(tool=name, allowed=allowed, reason=reason))

@@ -240,7 +240,9 @@ async def test_unknown_invoice_owner_can_confirm_exact_match_and_release_cancele
                                                Purpose.FINAL, "invoice", retry_of=original.id)
     assert retry["id"] != provider_id
     async with core.sessions() as session:
-        assert await session.scalar(select(AuditLog).where(AuditLog.reason == f"owner_verified:{OWNER}"))
+        audit = await session.scalar(select(AuditLog).where(AuditLog.tool == "reconcile_payment"))
+        assert audit.reason.startswith("owner_verified:participant:")
+        assert audit.reason != f"owner_verified:participant:{OWNER}"
 
 
 async def test_stale_limit_button_and_unlimited_confirmation_cannot_restore_consent(core_db, core_action):

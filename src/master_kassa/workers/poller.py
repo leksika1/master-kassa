@@ -9,7 +9,7 @@ from sqlalchemy import or_, select
 from master_kassa.db.models import (
     Approval, AuditLog, Business, Client, PaymentOp, RefundOp, SavedPaymentMethod, WorkOrder, now, utc,
 )
-from master_kassa.db.repositories import locked_order, notify
+from master_kassa.db.repositories import locked_order, notify, participant_id
 from master_kassa.domain.money import parse_amount
 from master_kassa.domain.states import OperationStatus, OrderStatus, Purpose
 from master_kassa.mcp.arguments import matches_operation
@@ -369,9 +369,13 @@ class Poller:
             operation.result = result
             operation.status = OperationStatus.PENDING
             operation.reconciled_at = None
+            reason = "provider_match"
+            if actor is not None:
+                member = await participant_id(session, order.business_id, actor)
+                reason = f"owner_verified:participant:{member}"
             session.add(AuditLog(
                 work_order_id=order.id, tool="reconcile_payment", allowed=True,
-                reason="provider_match" if actor is None else f"owner_verified:{actor}",
+                reason=reason,
             ))
             return operation
 
@@ -537,9 +541,10 @@ class Poller:
         client_recipient = claim.actor_tg_id if claim else client.tg_id
         recipients.add(client_recipient)
         for recipient in recipients:
+            role = "client" if recipient == client_recipient else "owner"
             await notify(session, order, recipient, "refund_status", f"{operation.id}:{status}:{recipient}",
-                         claim_id=claim_id, amount=str(operation.amount), status=status)
+                         role=role, claim_id=claim_id, amount=str(operation.amount), status=status)
             if finalized_receipt:
                 await notify(session, order, recipient, "refund_receipt", f"{operation.id}:{recipient}",
-                             claim_id=claim_id, status=finalized_receipt["status"],
+                             role=role, claim_id=claim_id, status=finalized_receipt["status"],
                              fiscal=finalized_receipt.get("fiscal_document_number"))

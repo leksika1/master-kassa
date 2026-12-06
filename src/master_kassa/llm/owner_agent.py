@@ -143,7 +143,7 @@ class OwnerAgent:
                     available = {f"{prefix}.{key}": value
                                  for key, value in (report.metrics or {"summary": report.text}).items()}
                     metrics.update(available)
-                    payload = {"data": report.data, "metrics": available}
+                    payload = {"data": tools.model_data(call.name, report.data), "metrics": list(available)}
                 messages.append({"role": "tool", "tool_call_id": call.id,
                                  "content": json.dumps(payload, ensure_ascii=False, default=str)})
         summaries = list(dict.fromkeys(report.text for report in reports))
