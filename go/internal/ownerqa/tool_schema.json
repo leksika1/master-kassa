@@ -1,0 +1,589 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "work_orders",
+      "description": "Orders opened in a period, optionally by current status.",
+      "parameters": {
+        "$defs": {
+          "OrderStatus": {
+            "enum": [
+              "accepted",
+              "diagnostics_paid",
+              "estimate_confirmed",
+              "in_progress",
+              "done",
+              "paid",
+              "closed"
+            ],
+            "title": "OrderStatus",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OrderStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Orders",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "extra_work",
+      "description": "Approved or declined extra-work line items by decision date. For extra-work revenue use revenue with purpose extra.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "approved",
+              "declined"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "status"
+        ],
+        "title": "ExtraWork",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "consents",
+      "description": "Recorded approvals and declines by decision date. Excludes inconclusive replies.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "approved",
+                  "declined"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcome"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Consents",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "unpaid",
+      "description": "Outstanding order obligations strictly older than N days, with link status separately.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "older_than_days": {
+            "maximum": 3650,
+            "minimum": 0,
+            "title": "Older Than Days",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "older_than_days"
+        ],
+        "title": "Unpaid",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "refunds_by_reason",
+      "description": "Completed refunds by reason, period of creation.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Dates",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "revenue",
+      "description": "Gross successful payments grouped by provider payment date or reconciliation date. Totals, counts, average check and breakdown by category or master. For diagnostics set purpose to diagnostics.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "purpose": {
+            "anyOf": [
+              {
+                "enum": [
+                  "diagnostics",
+                  "extra",
+                  "final"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Purpose"
+          },
+          "group_by": {
+            "anyOf": [
+              {
+                "enum": [
+                  "category",
+                  "master"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Group By"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Category"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Revenue",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "voice_to_payment_link",
+      "description": "Average seconds and sample count from master voice to sent payment link.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Dates",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "unpaid_reminders",
+      "description": "Client reminders and overdue alerts to masters queued by the payment poller.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Dates",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_payments_list",
+      "description": "YooKassa payments by creation date and optional status.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "waiting_for_capture",
+                  "succeeded",
+                  "canceled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Payments",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_payment",
+      "description": "Status and amount of one known YooKassa payment.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "object_id": {
+            "description": "YooKassa object ID from the question or an earlier tool result",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Object Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_id"
+        ],
+        "title": "ById",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_refunds_list",
+      "description": "YooKassa refunds by creation date, status, or linked payment ID.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "succeeded",
+                  "canceled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "payment_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Payment Id"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Refunds",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_refund",
+      "description": "Status and amount of one known YooKassa refund.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "object_id": {
+            "description": "YooKassa object ID from the question or an earlier tool result",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Object Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_id"
+        ],
+        "title": "ById",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_receipts",
+      "description": "YooKassa receipts by creation date. Returns counts of canceled, pending and registered receipts and the combined problem count. Omit status for all counts.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start": {
+            "description": "First day inclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last day exclusive, YYYY-MM-DD, Moscow time",
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "succeeded",
+                  "canceled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "payment_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Payment Id"
+          },
+          "refund_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Refund Id"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Receipts",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_invoice",
+      "description": "Status and amount of one known YooKassa invoice.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "object_id": {
+            "description": "YooKassa object ID from the question or an earlier tool result",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Object Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_id"
+        ],
+        "title": "ById",
+        "type": "object"
+      }
+    }
+  }
+]

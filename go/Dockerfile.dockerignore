@@ -1,0 +1,7 @@
+**
+!go/go.mod
+!go/go.sum
+!go/cmd/**
+!go/internal/**
+!codifiers/**
+!docs/mcp_write_contract.json
