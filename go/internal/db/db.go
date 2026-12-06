@@ -336,9 +336,9 @@ func NoticeRole(kind, key string) string {
 	switch kind {
 	case "claim_proposal", "owner_reconciliation", "refund_manual", "external_refund_review":
 		return "owner"
-	case "paid_master", "receipt_failed", "payment_failed_master", "provider_unknown", "overdue":
+	case "paid_master", "diagnostics_paid_master", "receipt_failed", "payment_failed_master", "provider_unknown", "overdue", "claim_redo_master", "claim_visit_request":
 		return "master"
-	case "checkout", "reminder", "diagnostics_offer", "final_offer", "paid_client", "receipt_failed_client", "payment_failed_client", "claim_resolution":
+	case "checkout", "reminder", "diagnostics_offer", "final_offer", "paid_client", "receipt_failed_client", "payment_failed_client", "claim_resolution", "diagnostics_paid_client", "claim_visit_time":
 		return "client"
 	case "extra_work":
 		parts := strings.SplitN(key, ":", 4)

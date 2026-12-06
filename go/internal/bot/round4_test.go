@@ -25,6 +25,40 @@ import (
 	"github.com/leksika1/master-kassa/go/internal/ownerqa"
 )
 
+func TestHelpCombinesRolesAndUsesQRForUnboundUsers(t *testing.T) {
+	combined := helpText(true, true, true)
+	for _, command := range []string{"/new", "/orders", "/extra", "/owner", "/unpaid", "/digest", "/claim"} {
+		if !strings.Contains(combined, command) {
+			t.Errorf("help omitted %s: %q", command, combined)
+		}
+	}
+	if guest := helpText(false, false, false); !strings.Contains(guest, "QR") || strings.Contains(guest, "/claim") {
+		t.Fatalf("guest help: %q", guest)
+	}
+}
+
+func TestCheckoutNoticesAndManualFallbackControls(t *testing.T) {
+	text, markup, err := render(notification{Order: 42, Kind: "final_offer", Data: db.Object{
+		"amount": "1600.00", "card": "saved", "last4": "4242", "diagnostics_paid": "1800.00", "extra_paid": "720.00",
+	}}, false)
+	if err != nil || text != "Заказ №42. К оплате за основной ремонт — 1 600 ₽.\nУже оплачено: диагностика — 1 800 ₽, допработы — 720 ₽.\nСписать с карты *4242?" {
+		t.Fatalf("final offer = %q, %v", text, err)
+	}
+	rows := markup.(Keyboard).Rows
+	if rows[0][0].Callback != "mk:card:42:saved" || rows[1][0].Callback != "mk:invoice:42:" {
+		t.Fatalf("final controls: %+v", rows)
+	}
+	if btn := manualButton(42); btn.Text != "Ввести вручную" || btn.Callback != "mk:edit:42:" {
+		t.Fatalf("manual estimate control: %+v", btn)
+	}
+	if pending := masterCheckoutHint("checkout_processing", "bot", "qr-token"); strings.Contains(pending, "qr-token") {
+		t.Fatalf("processing checkout exposes a link: %q", pending)
+	}
+	if checkout := masterCheckoutHint("checkout", "bot", "qr-token"); !strings.Contains(checkout, "https://t.me/bot?start=qr-token") {
+		t.Fatalf("pending checkout omitted order QR link: %q", checkout)
+	}
+}
+
 type ownerReportStore struct{ ownerqa.Store }
 
 func (ownerReportStore) Owners(context.Context, int64) ([]int64, error) { return []int64{303}, nil }

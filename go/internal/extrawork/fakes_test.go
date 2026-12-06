@@ -328,6 +328,15 @@ func (tx *memoryTx) PaymentForApproval(_ context.Context, orderID int64, purpose
 	return nil, nil
 }
 
+func (tx *memoryTx) HasActiveExtraPayment(_ context.Context, orderID, masterID int64) (bool, error) {
+	for _, payment := range tx.payments {
+		if payment.OrderID == orderID && payment.Purpose == PurposeExtra && payment.MasterApprovalID == masterID && payment.Status != "canceled" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (tx *memoryTx) HasUnpaidExtra(_ context.Context, orderID int64) (bool, error) {
 	for draftID, rows := range tx.lines {
 		if tx.approvals[draftID].OrderID != orderID {

@@ -65,7 +65,9 @@ func (r *Runtime) RegisterFeatures(ctx context.Context, settings config.Settings
 	extrawork.RegisterPoller(extraWorker{r}, extra)
 	claimService := claims.New(business, claimCatalog, services.ClaimStore{DB: r.Orders.DB}, services.ClaimGuard{Guard: r.Billing.Guard},
 		claimReader{provider}, claimLLM, nil)
-	claims.RegisterBot(claimRouter{f}, claimService, claimMessenger{r.API}, nil)
+	claims.RegisterBot(claimRouter{f}, claimService, claimMessenger{r.API}, nil, func(ctx context.Context, actor int64) (bool, error) {
+		return (services.ExtraStore{Orders: r.Orders}).HasAwaitingOffer(ctx, business, actor)
+	})
 	claims.RegisterPoller(r.Poller, claimService)
 	qa := ownerqa.New(ownerqa.NewPostgresStore(r.Orders.DB, access), business, categories, ownerReader{provider}, ownerLLM, ownerMessenger{r.API}, featureVoice{r}, nil)
 	ownerqa.Register(f, qa)
@@ -463,6 +465,11 @@ func (f *featureRoutes) session(chat int64) *featureSession {
 		f.sessions[chat] = s
 	}
 	return s
+}
+func (f *featureRoutes) reset(chat int64) {
+	f.sessionsMu.Lock()
+	defer f.sessionsMu.Unlock()
+	delete(f.sessions, chat)
 }
 func (f *featureRoutes) RegisterOwnerQA(h ownerqa.MessageHandler) { f.owner = h }
 func (f *featureRoutes) ownerMessage(ctx context.Context, m *Message, command string, busy bool) error {

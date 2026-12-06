@@ -11,6 +11,8 @@ import (
 	"github.com/leksika1/master-kassa/go/internal/services"
 )
 
+const ownerActions = "/unpaid — неоплаченные заказы\n/digest — сводка за сегодня\nЗадайте вопрос о заказах обычным сообщением."
+
 func (r *Runtime) owner(ctx context.Context, m *Message, command, args string) error {
 	business, err := r.Orders.Business(ctx)
 	if err != nil {
@@ -30,7 +32,7 @@ func (r *Runtime) owner(ctx context.Context, m *Message, command, args string) e
 		if err = r.Orders.DB.QueryRow(ctx, "select count(*) from work_orders where business_id=$1 and status<>'closed'", business.ID).Scan(&active); err != nil {
 			return err
 		}
-		return r.say(ctx, chat, fmt.Sprintf("%s\nАктивных заказов: %d", business.Name, active), nil)
+		return r.say(ctx, chat, fmt.Sprintf("%s\nАктивных заказов: %d\n\n%s", business.Name, active, ownerActions), nil)
 	case "/reconcile":
 		if len(parts) != 2 || !digits.MatchString(parts[0]) || len(parts[0]) > 10 {
 			return services.FlowError("Укажите номер операции из уведомления и ID из ЮKassa после команды /reconcile.")

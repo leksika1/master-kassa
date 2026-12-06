@@ -26,31 +26,143 @@ func CardKey(method *db.Method) string {
 	digest := sha256.Sum256([]byte(method.ID))
 	return hex.EncodeToString(digest[:8])
 }
-func Last4(method *db.Method) *string {
-	if method == nil {
+func last4(method *db.Method) any {
+	if method == nil || method.Last4 == nil {
 		return nil
 	}
-	return method.Last4
+	return *method.Last4
 }
 
 func ScheduleLink(ctx context.Context, q db.Queryer, order *db.Order, client db.Client, op *db.Operation) error {
+	details, err := checkoutDetails(ctx, q, op)
+	if err != nil || details == nil {
+		return err
+	}
+	return db.Notify(ctx, q, order.ID, client.TG, "checkout", strconv.Itoa(op.ID), details)
+}
+
+func checkoutDetails(ctx context.Context, q db.Queryer, op *db.Operation) (db.Object, error) {
 	url := mcp.CheckoutURL(op.Result)
 	if url == "" || op.Status != domain.Pending {
-		return nil
+		return nil, nil
 	}
 	version := 0
 	if op.Purpose == domain.Diagnostics {
-		limit, err := db.GetLimit(ctx, q, order.ID)
+		limit, err := db.GetLimit(ctx, q, op.OrderID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if limit != nil {
 			version = limit.ConsentID
 		}
 	}
-	return db.Notify(ctx, q, order.ID, client.TG, "checkout", strconv.Itoa(op.ID), db.Object{
+	return db.Object{
 		"url": url, "operation_id": op.ID, "purpose": op.Purpose, "amount": op.Amount.StringFixed(2), "limit_version": version,
+	}, nil
+}
+
+func FailedCheckoutDetails(op *db.Operation, method *db.Method) db.Object {
+	return db.Object{"operation_id": op.ID, "purpose": op.Purpose, "mode": op.Mode,
+		"amount": op.Amount.StringFixed(2), "last4": last4(method), "card": CardKey(method)}
+}
+
+type CheckoutView struct {
+	Kind string
+	Data db.Object
+}
+
+func (b *Billing) ClientCheckoutView(ctx context.Context, id int, actor int64) (db.Order, CheckoutView, error) {
+	var order *db.Order
+	var view CheckoutView
+	err := b.Orders.DB.Tx(ctx, func(q pgx.Tx) error {
+		var err error
+		order, _, err = b.Orders.clientOrder(ctx, q, id, actor)
+		if err == nil {
+			view, err = checkoutView(ctx, q, order)
+		}
+		return err
 	})
+	if err != nil {
+		return db.Order{}, CheckoutView{}, err
+	}
+	return *order, view, nil
+}
+
+func (b *Billing) MasterOrderView(ctx context.Context, id int, actor int64) (*db.Order, CheckoutView, []db.Approval, error) {
+	var order *db.Order
+	var view CheckoutView
+	var declined []db.Approval
+	err := b.Orders.DB.Tx(ctx, func(q pgx.Tx) error {
+		var err error
+		order, err = b.Orders.masterOrder(ctx, q, id, actor)
+		if err != nil {
+			return err
+		}
+		view, err = checkoutView(ctx, q, order)
+		if err != nil {
+			return err
+		}
+		declined, err = declinedExtraPayments(ctx, q, id)
+		return err
+	})
+	return order, view, declined, err
+}
+
+func checkoutView(ctx context.Context, q db.Queryer, order *db.Order) (CheckoutView, error) {
+	var purpose string
+	switch order.Status {
+	case domain.Accepted:
+		purpose = domain.Diagnostics
+	case domain.Done:
+		purpose = domain.Final
+	default:
+		return CheckoutView{}, nil
+	}
+	op, err := db.One(q.QueryRow(ctx, "select "+db.PaymentColumns+` from payment_ops
+		where work_order_id=$1 and purpose=$2 order by id desc limit 1`, order.ID, purpose), db.ScanPayment)
+	if err != nil {
+		return CheckoutView{}, err
+	}
+	if op != nil && (op.Status == domain.Reserved || op.Status == domain.Unknown || op.Status == domain.Pending || op.Status == domain.Succeeded) {
+		details, err := checkoutDetails(ctx, q, op)
+		if details != nil {
+			return CheckoutView{"checkout", details}, err
+		}
+		return CheckoutView{Kind: "checkout_processing"}, err
+	}
+	if purpose == domain.Final || op != nil && op.Status == domain.Canceled {
+		method, err := db.GetMethod(ctx, q, order.ClientID)
+		if err != nil {
+			return CheckoutView{}, err
+		}
+		if op != nil && op.Status == domain.Canceled {
+			return CheckoutView{"payment_failed_client", FailedCheckoutDetails(op, method)}, nil
+		}
+		lines, err := BaseLines(ctx, q, order)
+		if err != nil {
+			return CheckoutView{}, err
+		}
+		details, err := finalOffer(ctx, q, order.ID, lines, method)
+		return CheckoutView{"final_offer", details}, err
+	}
+	consent, err := db.LatestPaymentConsent(ctx, q, order.ID, purpose, false)
+	if err != nil {
+		return CheckoutView{}, err
+	}
+	if consent != nil && order.Diagnosed == nil {
+		return CheckoutView{Kind: "diagnostics_waiting"}, nil
+	}
+	line, err := DiagnosticLine(ctx, q, order.ID)
+	return CheckoutView{"diagnostics_offer", db.Object{"amount": line.Total.StringFixed(2), "welcome": consent == nil}}, err
+}
+
+func finalOffer(ctx context.Context, q db.Queryer, order int, lines []db.EstimateLine, method *db.Method) (db.Object, error) {
+	var diagnostics, extra decimal.Decimal
+	err := q.QueryRow(ctx, `select coalesce(sum(amount) filter (where purpose='diagnostics'),0),
+		coalesce(sum(amount) filter (where purpose='extra'),0) from payment_ops
+		where work_order_id=$1 and status='succeeded' and purpose in ('diagnostics','extra')`, order).Scan(&diagnostics, &extra)
+	return db.Object{"amount": domain.Total(db.Snapshots(lines)).StringFixed(2), "last4": last4(method), "card": CardKey(method),
+		"diagnostics_paid": diagnostics.StringFixed(2), "extra_paid": extra.StringFixed(2)}, err
 }
 
 func (b *Billing) DiagnosticsReady(ctx context.Context, id int, action rules.HumanAction) (mcp.Object, error) {
@@ -250,9 +362,11 @@ func (b *Billing) FinishWork(ctx context.Context, id int, action rules.HumanActi
 			return err
 		}
 		if method != nil || consent == nil {
-			return db.Notify(ctx, q, id, client.TG, "final_offer", "initial", db.Object{
-				"amount": domain.Total(db.Snapshots(lines)).StringFixed(2), "last4": Last4(method), "card": CardKey(method),
-			})
+			details, err := finalOffer(ctx, q, id, lines, method)
+			if err != nil {
+				return err
+			}
+			return db.Notify(ctx, q, id, client.TG, "final_offer", "initial", details)
 		}
 		consentID = consent.ID
 		return nil

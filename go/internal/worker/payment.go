@@ -156,8 +156,15 @@ func paymentSucceeded(ctx context.Context, q db.Queryer, order *db.Order, client
 		if err := saveCard(ctx, q, client.ID, payment); err != nil {
 			return err
 		}
-		_, err := q.Exec(ctx, "update work_orders set status='diagnostics_paid' where id=$1", order.ID)
-		return err
+		if _, err := q.Exec(ctx, "update work_orders set status='diagnostics_paid' where id=$1", order.ID); err != nil {
+			return err
+		}
+		key := strconv.Itoa(op.ID)
+		details := db.Object{"amount": op.Amount.StringFixed(2)}
+		if err := db.Notify(ctx, q, order.ID, client.TG, "diagnostics_paid_client", key, details); err != nil {
+			return err
+		}
+		return db.Notify(ctx, q, order.ID, &order.Master, "diagnostics_paid_master", key, details)
 	}
 	if op.Purpose == domain.Final && order.Status == domain.Done {
 		_, err := q.Exec(ctx, "update work_orders set status='paid' where id=$1", order.ID)
@@ -251,7 +258,5 @@ func paymentFailed(ctx context.Context, q db.Queryer, order *db.Order, client db
 	if err = db.Notify(ctx, q, order.ID, &order.Master, "payment_failed_master", key, db.Object{"purpose": op.Purpose}); err != nil {
 		return err
 	}
-	return db.Notify(ctx, q, order.ID, client.TG, "payment_failed_client", key, db.Object{
-		"operation_id": op.ID, "purpose": op.Purpose, "mode": op.Mode, "amount": op.Amount.StringFixed(2), "last4": services.Last4(method), "card": services.CardKey(method),
-	})
+	return db.Notify(ctx, q, order.ID, client.TG, "payment_failed_client", key, services.FailedCheckoutDetails(op, method))
 }

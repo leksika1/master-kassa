@@ -17,25 +17,31 @@ import (
 
 func (r *Runtime) start(ctx context.Context, m *Message, token string) error {
 	r.setDialog(m.Chat.ID, nil)
-	if token == "" {
-		business, err := r.Orders.Business(ctx)
-		if err != nil {
-			return err
-		}
-		text := "Откройте ссылку или отсканируйте QR, который выдал мастер."
-		if slices.Contains(business.Masters, m.From.ID) {
-			text = "/new — принять заказ\n/orders — активные заказы"
-		} else if slices.Contains(business.Owners, m.From.ID) {
-			text = "/owner — кабинет владельца"
-		}
-		return r.say(ctx, m.Chat.ID, text, nil)
+	if r.features != nil {
+		r.features.reset(m.Chat.ID)
 	}
-	order, amount, err := r.Orders.Bind(ctx, token, m.From.ID)
+	if token == "" {
+		return r.help(ctx, m)
+	}
+	bound, amount, err := r.Orders.Bind(ctx, token, m.From.ID)
 	if err != nil {
 		return err
 	}
-	if order.Status == domain.Accepted {
+	order, view, err := r.Billing.ClientCheckoutView(ctx, bound.ID, m.From.ID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case view.Kind == "diagnostics_offer" && view.Data["welcome"] == true:
 		return r.say(ctx, m.Chat.ID, r.Orders.Catalog.Messages.Welcome+"\n\n"+fmt.Sprintf(startConsent, money(amount)), one(acceptCheckout, "join", order.ID, ""))
+	case view.Kind == "diagnostics_waiting":
+		return r.showLimit(ctx, m.Chat.ID, m.From.ID, order.ID, "Ссылку пришлём, когда диагностика будет готова.")
+	case view.Kind != "":
+		text, markup, err := render(notification{Order: order.ID, Kind: view.Kind, Data: view.Data}, r.Fake != nil)
+		if err != nil {
+			return err
+		}
+		return r.say(ctx, m.Chat.ID, text, markup)
 	}
 	if err = r.say(ctx, m.Chat.ID, fmt.Sprintf("Заказ №%d привязан к вашему Telegram.", order.ID), nil); err != nil {
 		return err
@@ -45,6 +51,35 @@ func (r *Runtime) start(ctx context.Context, m *Message, token string) error {
 		return r.showLimit(ctx, m.Chat.ID, m.From.ID, order.ID, limitInstructions)
 	}
 	return nil
+}
+
+func (r *Runtime) help(ctx context.Context, m *Message) error {
+	business, err := r.Orders.Business(ctx)
+	if err != nil {
+		return err
+	}
+	client, err := r.Orders.HasClientOrder(ctx, m.From.ID)
+	if err != nil {
+		return err
+	}
+	return r.say(ctx, m.Chat.ID, helpText(slices.Contains(business.Masters, m.From.ID), slices.Contains(business.Owners, m.From.ID), client), nil)
+}
+
+func helpText(master, owner, client bool) string {
+	var actions []string
+	if master {
+		actions = append(actions, "/new — принять заказ\n/orders — активные заказы\n/extra — предложить допработы")
+	}
+	if owner {
+		actions = append(actions, "/owner — кабинет владельца\n"+ownerActions)
+	}
+	if client {
+		actions = append(actions, "/claim — сообщить о проблеме с заказом\nСсылка или QR от мастера открывают заказ.")
+	}
+	if len(actions) == 0 {
+		return "Откройте ссылку или отсканируйте QR, который выдал мастер."
+	}
+	return strings.Join(actions, "\n\n")
 }
 func (r *Runtime) showLimit(ctx context.Context, chat, actor int64, order int, text string) error {
 	version, err := r.Billing.LimitVersion(ctx, order, actor)

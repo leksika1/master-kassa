@@ -21,6 +21,7 @@ type Business struct {
 
 type Order struct {
 	ID, BusinessID, ClientTelegramID     int64 // ClientTelegramID is zero for SQL NULL.
+	MasterTelegramID                     int64
 	Status                               string
 	CreatedAt                            time.Time
 	DiagnosticsDoneAt, DoneAt            *time.Time
@@ -96,7 +97,7 @@ type Store interface {
 	Transaction(ctx context.Context, work func(Tx) error) error
 	// RefundCandidates mirrors Poller._poll_refunds: stale reserved, unlinked
 	// unknown, linked pending, linked succeeded with no terminal receipt, and
-	// linked canceled with NULL receipt_status. Scope by tenant.
+	// linked canceled with no receipt status or unhandled claim cancellation. Scope by tenant.
 	RefundCandidates(ctx context.Context, businessID int64, staleBefore time.Time) ([]RefundOp, error)
 }
 

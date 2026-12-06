@@ -16,6 +16,36 @@ type pollerFake struct {
 	name, purpose string
 }
 
+func TestReofferCompletedExtraRequiresFreshLinkConsent(t *testing.T) {
+	f := newFixture(t)
+	f.order(1, "1000", true)
+	draftID := f.propose(1, "coolant", approved)
+	must(t, f.s.SetLimit(f.ctx, 1, f.act(clientTG, "separate approval"), LimitChange{}))
+	f.guard.denial = &GuardViolation{Reason: "limit"}
+	_, err := f.s.Complete(f.ctx, 1, draftID, f.act(masterID, "completed"))
+	must(t, err)
+	f.guard.denial = nil
+	draft := f.store.data.approvals[draftID]
+	first := OfferRef{OrderID: 1, DraftID: draftID, Version: draft.Details.id("offer_version")}
+	result, err := f.s.Reply(f.ctx, first, f.act(clientTG, "refused"), no, 0)
+	must(t, err)
+	if result != no || len(f.guard.charges) != 0 {
+		t.Fatalf("refusal booked a charge: %s, %+v", result, f.guard.charges)
+	}
+	must(t, f.s.ReofferPayment(f.ctx, first, f.act(masterID, "reoffer")))
+	err = f.s.ReofferPayment(f.ctx, first, f.act(masterID, "stale reoffer"))
+	wantError(t, err, "Запрос уже изменился")
+	_, err = f.s.Reply(f.ctx, first, f.act(clientTG, "stale consent"), yes, 0)
+	wantError(t, err, "уже обработан")
+	fresh := first
+	fresh.Version++
+	_, err = f.s.Reply(f.ctx, fresh, f.act(clientTG, "fresh consent"), yes, 0)
+	must(t, err)
+	if len(f.guard.charges) != 1 || f.guard.charges[0].Mode != linkMode {
+		t.Fatalf("fresh confirmation must create one link: %+v", f.guard.charges)
+	}
+}
+
 func (p *pollerFake) Tick(name string, fn func(context.Context) error) { p.name, p.tick = name, fn }
 func (p *pollerFake) PaymentHooks(purpose string, hooks PaymentHooks) {
 	p.purpose, p.hooks = purpose, hooks
