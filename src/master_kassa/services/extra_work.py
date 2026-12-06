@@ -257,21 +257,34 @@ class ExtraWork:
             self._open(order)
             self._check_offer(await self._get_draft(session, order, draft_id), version)
 
-    async def find_reply(self, actor, reply_to=None):
-        if reply_to is None:
+    async def find_reply(self, actor, reply_to=None, *, uncertain_offer=None):
+        if reply_to is None and uncertain_offer is None:
             return None
+        if uncertain_offer is None:
+            binding = (Notification.delivered_at.is_not(None),
+                       Notification.data["message_id"].as_integer() == reply_to)
+        else:
+            order_id, target = uncertain_offer
+            binding = (Notification.delivery_uncertain_at.is_not(None), Notification.work_order_id == order_id,
+                       Notification.data["offer"].as_string() == target)
         async with self.sessions() as session:
             notice = await session.scalar(select(Notification).join(WorkOrder).where(
-                Notification.recipient == actor, Notification.kind == NOTICE, Notification.delivered_at.is_not(None),
+                Notification.recipient == actor, Notification.kind == NOTICE,
                 WorkOrder.business_id == self.orders.business_id, WorkOrder.status != OrderStatus.CLOSED,
-                Notification.data["offer"].as_string().is_not(None),
-                Notification.data["message_id"].as_integer() == reply_to,
+                Notification.data["offer"].as_string().is_not(None), *binding,
             ).limit(1))
             if notice is None:
                 return None
             draft_id, version = map(int, notice.data["offer"].split("."))
             self._check_offer(await session.get(Approval, draft_id), version)
             return notice.work_order_id, draft_id, version
+
+    async def has_awaiting_offer(self, actor):
+        async with self.sessions() as session:
+            return await session.scalar(select(Approval.id).join(WorkOrder).join(Client).where(
+                WorkOrder.business_id == self.orders.business_id, WorkOrder.status != OrderStatus.CLOSED,
+                Client.tg_id == actor, Approval.type == DRAFT, Approval.details["state"].as_string() == "awaiting",
+            ).limit(1)) is not None
 
     async def _reply_recorded(self, session, action):
         return await session.scalar(select(Approval.id).join(WorkOrder).where(

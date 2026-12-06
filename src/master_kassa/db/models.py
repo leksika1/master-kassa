@@ -26,6 +26,13 @@ class Base(DeclarativeBase):
     pass
 
 
+class HandledTelegramUpdate(Base):
+    __tablename__ = "handled_telegram_updates"
+
+    bot_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+
+
 class Business(Base):
     __tablename__ = "businesses"
 

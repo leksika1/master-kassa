@@ -212,6 +212,10 @@ class Telegram:
                     self.faults.pop(index)
                     call.status = status
                     self.calls.append(call)
+                    if status == 0:
+                        await self.respond(method, data)
+                        request.transport.abort()
+                        return web.Response()
                     return self.error(status, retry_after)
             self.calls.append(call)
             result = await self.respond(method, data)
@@ -336,3 +340,6 @@ class Telegram:
 
     def fail_once(self, method, status, *, where=lambda data: True, retry_after=None):
         self.faults.append((method, where, status, retry_after))
+
+    def lose_send_response(self, *, where):
+        self.fail_once("sendMessage", 0, where=where)

@@ -93,7 +93,7 @@ async def build_runtime(settings, sessions, catalog, transport, chat, stt, bot, 
     runtime = Runtime(orders, Billing(orders, guard), stt, fake,
                       claims=Claims(orders, Refunds(guard), Investigation(chat)))
     dp = build_dispatcher(runtime, chat)
-    runtime.poller = ExtraWorkPoller(dp["extra"], business.id, interval=settings.poll_seconds,
+    runtime.poller = ExtraWorkPoller(dp["extra"], business.id, claims=runtime.claims, interval=settings.poll_seconds,
                                      reminder_hours=settings.reminder_hours)
     delivery = Delivery(sessions, business.id, bot, fake=fake is not None)
     return runtime, dp, delivery
@@ -185,7 +185,7 @@ async def main():
         exit_stack.push_async_callback(dp.emit_shutdown, bot=bot)
         tasks = start_runtime_tasks(settings, runtime, dp, delivery)
         warmup = asyncio.create_task(stt.warm_up()) if isinstance(stt, LocalWhisper) else None
-        polling = asyncio.create_task(poll_telegram(bot, dp, runtime.billing.guard, stopping))
+        polling = asyncio.create_task(poll_telegram(bot, dp, runtime.billing.guard, stopping, sessions=sessions))
         tasks.append(polling)
         try:
             if lock_connection is not None:

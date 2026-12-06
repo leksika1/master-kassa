@@ -127,6 +127,10 @@ async def _start(message, state, runtime, complaint, *, explicit=False):
 async def _submit(message, runtime, order_id, actor, source, complaint):
     action = HumanAction(actor, source, f"msg:{source}", complaint)
     claim_id = await runtime.claims.submit(order_id, action)
+    await _acknowledge_claim(message, claim_id, order_id)
+
+
+async def _acknowledge_claim(message, claim_id, order_id):
     await message.answer(f"Претензия №{claim_id} по заказу №{order_id} передана на рассмотрение.")
 
 
@@ -144,7 +148,10 @@ async def _customer_text(message, runtime):
     return actor not in business.owner_tg_ids and actor not in business.master_tg_ids
 
 
-async def client_text(message, state, runtime):
+async def client_text(message, state, runtime, extra=None):
+    if message.reply_to_message and extra is not None and await extra.has_awaiting_offer(message.from_user.id):
+        await message.answer("Ответьте на актуальную смету допработ или нажмите в ней кнопку «Написать ответ».")
+        return
     return await _start(message, state, runtime, message.text)
 
 
@@ -155,6 +162,12 @@ async def claim_dialog_text(message, state, runtime):
 async def select_order(callback, callback_data, state, runtime):
     pending = (await state.get_data()).get("claim_intake")
     if not pending or pending["message_id"] != callback_data.ref:
+        if callback_data.verb == "order":
+            existing = await runtime.claims.existing_submission(callback.from_user.id, f"msg:{callback_data.ref}")
+            if existing is not None:
+                await callback.answer()
+                await _acknowledge_claim(callback.message, *existing)
+                return
         raise FlowError("Список заказов устарел. Отправьте описание проблемы снова.")
     complaint = pending["text"]
     choices = await runtime.claims.choices(callback.from_user.id, complaint)

@@ -1,6 +1,7 @@
 import base64
 import json
 from dataclasses import dataclass
+from inspect import isawaitable
 
 from aiohttp import web
 
@@ -88,6 +89,8 @@ class OpenAI:
                 if step.times == 0:
                     self.scripts.pop(index)
                 reply = step.reply(body) if callable(step.reply) else step.reply
+                if isawaitable(reply):
+                    reply = await reply
                 break
             else:
                 raise AssertionError("Unscripted chat completion")

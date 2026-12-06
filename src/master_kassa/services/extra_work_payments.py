@@ -35,12 +35,15 @@ class ExtraWorkGuard(RulesGuard):
 
 
 class ExtraWorkPoller(Poller):
-    def __init__(self, extra, business_id, **kwargs):
+    def __init__(self, extra, business_id, *, claims=None, **kwargs):
         super().__init__(extra.sessions, extra.guard, business_id, **kwargs)
-        self.extra = extra
+        self.extra, self.claims = extra, claims
 
     def _tick_handlers(self):
-        return (*super()._tick_handlers(), ("extra_payments", self.recover_extra_payments))
+        handlers = (*super()._tick_handlers(), ("extra_payments", self.recover_extra_payments))
+        if self.claims is not None:
+            handlers += (("claims", self.claims.recover_investigations),)
+        return handlers
 
     async def recover_extra_payments(self):
         # A recorded completion can survive a restart or a confirmed pre-send failure.
