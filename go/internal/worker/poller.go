@@ -22,6 +22,11 @@ type Poller struct {
 	Guard                   *rules.Guard
 	BusinessID              int
 	Interval, ReminderAfter time.Duration
+	handlers                []tickHandler
+	PaymentFailed           func(context.Context, pgx.Tx, db.Order, db.Client, db.Operation) (bool, error)
+	PaymentSucceeded        func(context.Context, pgx.Tx, db.Client, db.Operation, mcp.Object) error
+	PaymentReceipt          func(context.Context, pgx.Tx, db.Order, db.Client, db.Operation) (bool, error)
+	Observe                 func(*db.Operation, string, mcp.Object, mcp.Object)
 }
 
 func (p *Poller) Run(ctx context.Context) {
@@ -37,11 +42,31 @@ func (p *Poller) Run(ctx context.Context) {
 	}
 }
 
+type tickHandler struct {
+	name string
+	tick func(context.Context) error
+}
+
+func (p *Poller) OnTick(name string, tick func(context.Context) error) {
+	p.handlers = append(p.handlers, tickHandler{name, tick})
+}
+func (p *Poller) RegisterPeriodic(name string, interval time.Duration, tick func(context.Context) error) {
+	var next time.Time
+	p.OnTick(name, func(ctx context.Context) error {
+		if time.Now().Before(next) {
+			return nil
+		}
+		err := tick(ctx)
+		next = time.Now().Add(interval)
+		return err
+	})
+}
 func (p *Poller) Tick(ctx context.Context) {
-	for _, handler := range []struct {
-		name string
-		tick func(context.Context) error
-	}{{"payments", p.payments}, {"refunds", p.refunds}} {
+	handlers := []tickHandler{{"payments", p.payments}}
+	if !slices.ContainsFunc(p.handlers, func(h tickHandler) bool { return h.name == "refunds" }) {
+		handlers = append(handlers, tickHandler{"refunds", p.refunds})
+	}
+	for _, handler := range append(handlers, p.handlers...) {
 		if err := handler.tick(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("poll_handler_failed", "handler", handler.name, "type", fmt.Sprintf("%T", err))
 		}
@@ -373,6 +398,17 @@ func (p *Poller) attach(ctx context.Context, observed db.Operation, record mcp.O
 				return services.FlowError("Сверка доступна владельцу этого сервиса.")
 			}
 			reason = fmt.Sprintf("owner_verified:%d", *actor)
+			access, err := db.AccessSchema(ctx, q)
+			if err != nil {
+				return err
+			}
+			if access {
+				member, err := db.ParticipantID(ctx, q, order.BusinessID, *actor)
+				if err != nil {
+					return err
+				}
+				reason = fmt.Sprintf("owner_verified:participant:%d", member)
+			}
 		}
 		existing := op.PaymentID
 		if field == "invoice_id" {

@@ -269,7 +269,6 @@ func refundNotices(ctx context.Context, q db.Queryer, order *db.Order, op *db.Op
 		return err
 	}
 	claimID := approval.Details["claim_id"]
-	var message any
 	if id, ok := domain.Int(claimID); ok {
 		claim, err := db.GetApproval(ctx, q, id)
 		if err != nil {
@@ -277,7 +276,6 @@ func refundNotices(ctx context.Context, q db.Queryer, order *db.Order, op *db.Op
 		}
 		if claim != nil {
 			client.TG = &claim.Actor
-			message = claim.Details["client_text"]
 		}
 	}
 	recipients := map[int64]bool{}
@@ -288,12 +286,8 @@ func refundNotices(ctx context.Context, q db.Queryer, order *db.Order, op *db.Op
 		recipients[*client.TG] = true
 	}
 	for recipient := range recipients {
-		var clientText any
-		if client.TG != nil && recipient == *client.TG {
-			clientText = message
-		}
 		if err := db.Notify(ctx, q, order.ID, &recipient, "refund_status", fmt.Sprintf("%d:%s:%d", op.ID, op.Status, recipient), db.Object{
-			"claim_id": claimID, "amount": op.Amount.StringFixed(2), "status": op.Status, "message": clientText,
+			"claim_id": claimID, "amount": op.Amount.StringFixed(2), "status": op.Status,
 		}); err != nil {
 			return err
 		}

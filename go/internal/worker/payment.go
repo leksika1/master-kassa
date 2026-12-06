@@ -30,7 +30,11 @@ func (p *Poller) applyPayment(ctx context.Context, observed db.Operation, status
 		if checkout == nil {
 			checkout = payment
 		}
-		observe(op, status, payment, checkout)
+		if p.Observe != nil {
+			p.Observe(op, status, payment, checkout)
+		} else {
+			observe(op, status, payment, checkout)
+		}
 		if terminalReceipt(op.ReceiptStatus) {
 			_, err = q.Exec(ctx, "update payment_ops set provider_paid_at=$2,result=$3 where id=$1", op.ID, op.ProviderPaid, op.Result)
 			return err
@@ -57,7 +61,17 @@ func (p *Poller) applyPayment(ctx context.Context, observed db.Operation, status
 		op.Status = status
 		switch status {
 		case domain.Canceled:
-			if err = paymentFailed(ctx, q, order, client, op); err != nil {
+			handled := false
+			if p.PaymentFailed != nil {
+				handled, err = p.PaymentFailed(ctx, q, *order, client, *op)
+				if err != nil {
+					return err
+				}
+			}
+			if !handled {
+				err = paymentFailed(ctx, q, order, client, op)
+			}
+			if err != nil {
 				return err
 			}
 		case domain.Pending:
@@ -79,7 +93,12 @@ func (p *Poller) applyPayment(ctx context.Context, observed db.Operation, status
 			}
 		case domain.Succeeded:
 			if op.Reconciled == nil {
-				if err = paymentSucceeded(ctx, q, order, client, op, payment); err != nil {
+				if p.PaymentSucceeded != nil && op.Purpose == domain.Extra {
+					err = p.PaymentSucceeded(ctx, q, client, *op, payment)
+				} else {
+					err = paymentSucceeded(ctx, q, order, client, op, payment)
+				}
+				if err != nil {
 					return err
 				}
 				at := time.Now().UTC()
@@ -88,7 +107,17 @@ func (p *Poller) applyPayment(ctx context.Context, observed db.Operation, status
 			if receipt != nil {
 				op.ReceiptStatus = mcp.Text(receipt, "status")
 			}
-			if err = paymentReceiptNotices(ctx, q, order, client, op, receipt); err != nil {
+			handled := false
+			if p.PaymentReceipt != nil {
+				handled, err = p.PaymentReceipt(ctx, q, *order, client, *op)
+				if err != nil {
+					return err
+				}
+			}
+			if !handled {
+				err = paymentReceiptNotices(ctx, q, order, client, op, receipt)
+			}
+			if err != nil {
 				return err
 			}
 		}

@@ -2,9 +2,13 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/leksika1/master-kassa/go/internal/claims"
+	"github.com/leksika1/master-kassa/go/internal/extrawork"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -23,15 +27,15 @@ type Delivery struct {
 	Fake       bool
 }
 type notification struct {
-	ID, Order int
-	Recipient int64
-	Kind      string
-	Data      db.Object
+	ID, Order, Parts int
+	Recipient        int64
+	Key, Kind, Role  string
+	Data             db.Object
 }
 
 func scanNotification(row db.Scanner) (notification, error) {
 	var n notification
-	err := row.Scan(&n.ID, &n.Order, &n.Recipient, &n.Kind, &n.Data)
+	err := row.Scan(&n.ID, &n.Order, &n.Recipient, &n.Key, &n.Kind, &n.Role, &n.Data, &n.Parts)
 	return n, err
 }
 func (d *Delivery) Run(ctx context.Context) {
@@ -48,101 +52,193 @@ func (d *Delivery) Run(ctx context.Context) {
 		}
 	}
 }
+
+type deliveryPart struct {
+	text   string
+	markup any
+}
+
 func (d *Delivery) Tick(ctx context.Context) error {
 	for range 50 {
 		var n *notification
-		skipped := false
+		var parts []deliveryPart
 		err := d.DB.Tx(ctx, func(q pgx.Tx) error {
 			var err error
-			n, err = db.One(q.QueryRow(ctx, `select n.id,n.work_order_id,n.recipient,n.kind,n.data from notifications n
-    join work_orders w on w.id=n.work_order_id
-    where n.delivered_at is null and n.next_attempt_at<=now() and w.business_id=$1
+			n, err = db.One(q.QueryRow(ctx, `select n.id,n.work_order_id,n.recipient,n.key,n.kind,coalesce(to_jsonb(n)->>'recipient_role',''),n.data,n.delivered_parts
+    from notifications n join work_orders w on w.id=n.work_order_id
+    where n.delivered_at is null and n.delivery_uncertain_at is null and n.next_attempt_at<=now() and w.business_id=$1
     order by n.id limit 1 for update of n skip locked`, d.BusinessID), scanNotification)
 			if err != nil || n == nil {
 				return err
 			}
-			expected := ""
-			switch n.Kind {
-			case "checkout", "reminder":
-				expected = domain.Pending
-			case "owner_reconciliation":
-				expected = domain.Unknown
+			allowed, err := d.authorized(ctx, q, *n)
+			if err != nil {
+				return err
 			}
-			if expected != "" {
-				id, _ := domain.Int(n.Data["operation_id"])
-				op, err := db.GetPayment(ctx, q, id)
+			if allowed {
+				allowed, err = deliveryCurrent(ctx, q, *n)
 				if err != nil {
 					return err
 				}
-				if op == nil || op.Status != expected {
-					skipped = true
-					_, err = q.Exec(ctx, "update notifications set delivered_at=now() where id=$1", n.ID)
-					return err
-				}
 			}
-			_, err = q.Exec(ctx, "update notifications set next_attempt_at=now()+interval '2 minutes' where id=$1", n.ID)
+			if !allowed {
+				_, err = q.Exec(ctx, "update notifications set delivered_at=now() where id=$1", n.ID)
+				return err
+			}
+			parts, err = d.parts(*n)
+			if err != nil || n.Parts < 0 || n.Parts >= len(parts) {
+				slog.Warn("notification_render_failed", "id", n.ID, "kind", n.Kind)
+				parts = nil
+				_, err = q.Exec(ctx, "update notifications set next_attempt_at=now()+interval '1 minute' where id=$1", n.ID)
+				return err
+			}
+			_, err = q.Exec(ctx, "update notifications set delivery_uncertain_at=now() where id=$1", n.ID)
 			return err
 		})
 		if err != nil || n == nil {
 			return err
 		}
-		if skipped {
+		if parts == nil {
 			continue
 		}
-		if err = d.send(ctx, *n); err != nil {
-			slog.Warn("notification_failed", "id", n.ID, "type", fmt.Sprintf("%T", err))
-			var limited RetryAfter
-			if errors.As(err, &limited) {
-				if _, err = d.DB.Exec(ctx, "update notifications set next_attempt_at=$2 where id=$1", n.ID, time.Now().Add(time.Duration(limited))); err != nil {
-					return err
-				}
+		part := parts[n.Parts]
+		sent, err := d.API.Send(ctx, n.Recipient, part.text, part.markup)
+		if err != nil {
+			var delay RetryAfter
+			switch {
+			case errors.As(err, &delay):
+			case errors.Is(err, errRejected):
+				delay = RetryAfter(time.Minute)
+			default:
+				slog.Warn("notification_outcome_unknown", "id", n.ID, "type", fmt.Sprintf("%T", err))
+				continue
+			}
+			if _, err = d.DB.Exec(ctx, "update notifications set delivery_uncertain_at=null,next_attempt_at=$2 where id=$1", n.ID, time.Now().Add(time.Duration(delay))); err != nil {
+				return err
 			}
 			continue
 		}
-		if err = d.markDelivered(ctx, *n); err != nil {
+		if err = d.markDelivered(ctx, *n, sent.ID, n.Parts == len(parts)-1); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-func (d *Delivery) send(ctx context.Context, n notification) error {
+func (d *Delivery) authorized(ctx context.Context, q pgx.Tx, n notification) (bool, error) {
+	var master int64
+	var client *int64
+	var masters, owners []int64
+	err := q.QueryRow(ctx, `select w.master_tg_id,c.tg_id,b.master_tg_ids,b.owner_tg_ids from work_orders w
+  join clients c on c.id=w.client_id join businesses b on b.id=w.business_id
+  where w.id=$1 and w.business_id=$2`, n.Order, d.BusinessID).Scan(&master, &client, &masters, &owners)
+	if err != nil {
+		return false, err
+	}
+	role := n.Role
+	isClient := client != nil && *client == n.Recipient
+	if role == "" {
+		role = db.NoticeRole(n.Kind, n.Key)
+		if n.Kind == "refund_status" || n.Kind == "refund_receipt" {
+			role = "owner"
+			if isClient {
+				role = "client"
+			}
+		}
+	}
+	switch role {
+	case "owner":
+		return slices.Contains(owners, n.Recipient), nil
+	case "master":
+		return master == n.Recipient && slices.Contains(masters, n.Recipient), nil
+	case "client":
+		return isClient, nil
+	default:
+		return false, nil
+	}
+}
+func deliveryCurrent(ctx context.Context, q pgx.Tx, n notification) (bool, error) {
+	var expected string
+	switch n.Kind {
+	case "checkout", "reminder":
+		expected = domain.Pending
+	case "owner_reconciliation":
+		expected = domain.Unknown
+	default:
+		return true, nil
+	}
+	id, _ := domain.Int(n.Data["operation_id"])
+	op, err := db.GetPayment(ctx, q, id)
+	return op != nil && op.Status == expected && op.OrderID == n.Order, err
+}
+func (d *Delivery) parts(n notification) ([]deliveryPart, error) {
+	if n.Kind == extrawork.NoticeKind {
+		text, markup, _, err := extrawork.RenderNotice(extrawork.Notification{OrderID: int64(n.Order), Recipient: n.Recipient, Kind: n.Kind, Key: n.Key, Data: extrawork.Details(n.Data)})
+		var controls any
+		if len(markup.InlineKeyboard) > 0 || markup.ForceReply {
+			controls = markup
+		}
+		return []deliveryPart{{text, controls}}, err
+	}
+	switch n.Kind {
+	case "claim_proposal", "claim_resolution", "refund_status", "refund_manual", "refund_receipt", "external_refund_review":
+		raw, err := json.Marshal(n.Data)
+		if err != nil {
+			return nil, err
+		}
+		var data claims.Fields
+		if err = json.Unmarshal(raw, &data); err != nil {
+			return nil, err
+		}
+		messages, _ := claims.RenderNotification(claims.Notification{Kind: n.Kind, Data: data})
+		parts := make([]deliveryPart, 0, len(messages))
+		for _, m := range messages {
+			parts = append(parts, deliveryPart{m.Text, claimMarkup(m.Keyboard)})
+		}
+		return parts, nil
+	}
 	text, markup, err := render(n, d.Fake)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var parts []deliveryPart
 	if n.Kind == "paid_client" {
 		rows, ok := n.Data["items"].([]any)
 		if !ok {
-			return mcp.ErrResponse
+			return nil, mcp.ErrResponse
 		}
 		for _, value := range rows {
 			row, ok := value.(map[string]any)
 			if !ok {
-				return mcp.ErrResponse
+				return nil, mcp.ErrResponse
 			}
 			count, ok := domain.Int(row["quantity"])
 			amount, err := domain.Decimal(row["price"])
 			if !ok || err != nil {
-				return mcp.ErrResponse
+				return nil, mcp.ErrResponse
 			}
 			line := fmt.Sprintf("%s × %d · %s", mcp.Text(row, "description"), count, money(amount.Mul(decimal.NewFromInt(int64(count)))))
 			if utf8.RuneCountInString(text)+utf8.RuneCountInString(line) >= 3700 {
-				if _, err = d.API.Send(ctx, n.Recipient, text, nil); err != nil {
-					return err
-				}
+				parts = append(parts, deliveryPart{text, nil})
 				text = "Позиции чека"
 			}
 			text += "\n" + line
 		}
 	}
-	_, err = d.API.Send(ctx, n.Recipient, text, markup)
-	return err
+	return append(parts, deliveryPart{text, markup}), nil
 }
-func (d *Delivery) markDelivered(ctx context.Context, n notification) error {
+
+func (d *Delivery) markDelivered(ctx context.Context, n notification, messageID int64, last bool) error {
 	var elapsed *float64
 	err := d.DB.Tx(ctx, func(q pgx.Tx) error {
+		if !last {
+			_, err := q.Exec(ctx, "update notifications set delivered_parts=delivered_parts+1,delivery_uncertain_at=null where id=$1", n.ID)
+			return err
+		}
+		if offer, ok := n.Data["offer"].(string); ok && offer != "" {
+			n.Data["message_id"] = messageID
+		}
 		var at time.Time
-		if err := q.QueryRow(ctx, "update notifications set delivered_at=now() where id=$1 returning delivered_at", n.ID).Scan(&at); err != nil {
+		if err := q.QueryRow(ctx, "update notifications set delivered_at=now(),delivered_parts=delivered_parts+1,delivery_uncertain_at=null,data=$2 where id=$1 returning delivered_at", n.ID, n.Data).Scan(&at); err != nil {
 			return err
 		}
 		if n.Kind != "checkout" || n.Data["purpose"] != domain.Final {
@@ -275,9 +371,6 @@ func render(n notification, fake bool) (string, any, error) {
 			status = "выполнен"
 		}
 		text = claimPrefix(data) + fmt.Sprintf("Возврат %s %s.", price, status) + fiscalText(data["fiscal"])
-		if message := mcp.Text(data, "message"); message != "" && data["status"] == domain.Succeeded {
-			text += "\n" + message
-		}
 	case "refund_manual":
 		text = claimPrefix(data) + fmt.Sprintf("Проверьте возврат %s вручную в ЮKassa. Код операции %s.", price, mcp.Text(data, "operation_key"))
 	case "refund_receipt":

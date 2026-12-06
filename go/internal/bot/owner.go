@@ -6,10 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/leksika1/master-kassa/go/internal/domain"
-	"github.com/leksika1/master-kassa/go/internal/rules"
 	"github.com/leksika1/master-kassa/go/internal/services"
 )
 
@@ -54,31 +52,7 @@ func (r *Runtime) owner(ctx context.Context, m *Message, command, args string) e
 			text = "Исход операции ещё не подтверждён."
 		}
 		return r.say(ctx, chat, text, nil)
-	case "/reconcile_refund":
-		const invalid = services.FlowError("Формат: /reconcile_refund номер_платежа ID_возврата 1,2")
-		if len(parts) != 3 || utf8.RuneCountInString(parts[1]) > 128 {
-			return invalid
-		}
-		var numbers []int
-		for _, raw := range append([]string{parts[0]}, strings.Split(parts[2], ",")...) {
-			value, err := strconv.Atoi(raw)
-			if err != nil || !digits.MatchString(raw) || len(raw) > 9 {
-				return invalid
-			}
-			numbers = append(numbers, value)
-		}
-		if len(numbers) < 2 || len(numbers) > 101 {
-			return invalid
-		}
-		indexes := numbers[1:]
-		for i := range indexes {
-			indexes[i]--
-		}
-		action := rules.HumanAction{Actor: actor, MessageID: m.ID, Event: strconv.FormatInt(m.ID, 10), Text: m.Text}
-		if err := r.Billing.Guard.ReconcileExternalRefund(ctx, business.ID, numbers[0], parts[1], indexes, action); err != nil {
-			return err
-		}
-		return r.say(ctx, chat, "Позиции внешнего возврата записаны. Можно вернуться к претензии.", nil)
+
 	}
 	return nil
 }

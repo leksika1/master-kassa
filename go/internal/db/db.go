@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -184,31 +186,36 @@ type Approval struct {
 	Details          Object
 }
 
-const approvalColumns = "id,work_order_id,type,purpose,amount,actor_tg_id,tg_message_id,event_key,raw_text,created_at,valid_until,details"
+const ApprovalColumns = "id,work_order_id,type,purpose,amount,actor_tg_id,tg_message_id,event_key,raw_text,created_at,valid_until,details"
 
-func scanApproval(row Scanner) (Approval, error) {
+func ScanApproval(row Scanner) (Approval, error) {
 	var a Approval
 	err := row.Scan(&a.ID, &a.OrderID, &a.Type, &a.Purpose, &a.Amount, &a.Actor, &a.MessageID, &a.Event, &a.Text, &a.Created, &a.Expires, &a.Details)
 	return a, err
 }
 func GetApproval(ctx context.Context, q Queryer, id int) (*Approval, error) {
-	return One(q.QueryRow(ctx, "select "+approvalColumns+" from approvals where id=$1", id), scanApproval)
+	return One(q.QueryRow(ctx, "select "+ApprovalColumns+" from approvals where id=$1", id), ScanApproval)
 }
 func EventApproval(ctx context.Context, q Queryer, order int, kind, event string) (*Approval, error) {
-	return One(q.QueryRow(ctx, "select "+approvalColumns+" from approvals where work_order_id=$1 and type=$2 and event_key=$3", order, kind, event), scanApproval)
+	return One(q.QueryRow(ctx, "select "+ApprovalColumns+" from approvals where work_order_id=$1 and type=$2 and event_key=$3", order, kind, event), ScanApproval)
 }
 func LatestPaymentConsent(ctx context.Context, q Queryer, order int, purpose string, standing bool) (*Approval, error) {
-	return One(q.QueryRow(ctx, `select `+approvalColumns+` from approvals where work_order_id=$1
+	return One(q.QueryRow(ctx, `select `+ApprovalColumns+` from approvals where work_order_id=$1
  and type='client_payment' and purpose=$2 and (not $3 or details::jsonb->'standing' = 'true'::jsonb)
- order by id desc limit 1`, order, purpose, standing), scanApproval)
+ order by id desc limit 1`, order, purpose, standing), ScanApproval)
 }
 func InsertApproval(ctx context.Context, q Queryer, a Approval) (int, error) {
 	if a.Details == nil {
 		a.Details = Object{}
 	}
+	created := a.Created
+	if created.IsZero() {
+		// Approval validity is evaluated against the application clock.
+		created = time.Now().UTC()
+	}
 	var id int
-	err := q.QueryRow(ctx, `insert into approvals(work_order_id,type,purpose,amount,actor_tg_id,tg_message_id,event_key,raw_text,created_at,details)
- values($1,$2,$3,$4,$5,$6,$7,$8,now(),$9) returning id`, a.OrderID, a.Type, a.Purpose, a.Amount, a.Actor, a.MessageID, a.Event, a.Text, a.Details).Scan(&id)
+	err := q.QueryRow(ctx, `insert into approvals(work_order_id,type,purpose,amount,actor_tg_id,tg_message_id,event_key,raw_text,created_at,details,valid_until)
+ values($1,$2,$3,$4,$5,$6,$7,$8,$10,$9,$11) returning id`, a.OrderID, a.Type, a.Purpose, a.Amount, a.Actor, a.MessageID, a.Event, a.Text, a.Details, created, a.Expires).Scan(&id)
 	return id, err
 }
 
@@ -287,10 +294,63 @@ func Audit(ctx context.Context, q Queryer, tool string, orderID *int, allowed bo
 	return err
 }
 func Notify(ctx context.Context, q Queryer, order int, recipient *int64, kind, suffix string, data Object) error {
-	if recipient == nil || *recipient == 0 {
+	if recipient == nil {
 		return nil
 	}
+	return Enqueue(ctx, q, order, *recipient, fmt.Sprintf("%d:%s:%s", order, kind, suffix), kind, data)
+}
+func Enqueue(ctx context.Context, q Queryer, order int, recipient int64, key, kind string, data Object) error {
+	if recipient == 0 {
+		return nil
+	}
+	var hasRole bool
+	if err := q.QueryRow(ctx, `select exists(select 1 from pg_attribute
+   where attrelid='notifications'::regclass and attname='recipient_role' and not attisdropped)`).Scan(&hasRole); err != nil {
+		return err
+	}
+	if hasRole {
+		role := NoticeRole(kind, key)
+		if kind == "refund_status" || kind == "refund_receipt" {
+			role = "owner"
+			var client bool
+			if err := q.QueryRow(ctx, `select coalesce(c.tg_id=$2,false) from clients c
+    join work_orders w on w.client_id=c.id where w.id=$1`, order, recipient).Scan(&client); err != nil {
+				return err
+			}
+			if client {
+				role = "client"
+			}
+		}
+		if role == "" {
+			return fmt.Errorf("unknown recipient role for %s", kind)
+		}
+		_, err := q.Exec(ctx, `insert into notifications(key,work_order_id,recipient,kind,data,recipient_role,created_at,next_attempt_at)
+   values($1,$2,$3,$4,$5,$6,now(),now()) on conflict(key) do nothing`, key, order, recipient, kind, data, role)
+		return err
+	}
 	_, err := q.Exec(ctx, `insert into notifications(key,work_order_id,recipient,kind,data,created_at,next_attempt_at)
- values(format('%s:%s:%s',$1::int,$3::text,$4::text),$1,$2,$3,$5,now(),now()) on conflict(key) do nothing`, order, *recipient, kind, suffix, data)
+ values($1,$2,$3,$4,$5,now(),now()) on conflict(key) do nothing`, key, order, recipient, kind, data)
 	return err
+}
+func NoticeRole(kind, key string) string {
+	switch kind {
+	case "claim_proposal", "owner_reconciliation", "refund_manual", "external_refund_review":
+		return "owner"
+	case "paid_master", "receipt_failed", "payment_failed_master", "provider_unknown", "overdue":
+		return "master"
+	case "checkout", "reminder", "diagnostics_offer", "final_offer", "paid_client", "receipt_failed_client", "payment_failed_client", "claim_resolution":
+		return "client"
+	case "extra_work":
+		parts := strings.SplitN(key, ":", 4)
+		if len(parts) < 3 {
+			return ""
+		}
+		switch parts[2] {
+		case "decline", "question", "partial", "ready", "review", "canceled":
+			return "master"
+		case "limit", "offer", "clarify", "answer", "canceled-card", "canceled-link", "extra-receipt":
+			return "client"
+		}
+	}
+	return ""
 }

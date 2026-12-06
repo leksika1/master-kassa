@@ -22,7 +22,13 @@ type Completer interface {
 	Complete(context.Context, string, string, json.RawMessage) (string, error)
 }
 type Parser struct{ Client Completer }
+type ParsedItem struct {
+	Code, Source string
+	Quantity     decimal.Decimal
+	Confidence   float64
+}
 type Parsed struct {
+	Items     []ParsedItem
 	Requests  []domain.Request
 	Unmatched []string
 }
@@ -87,7 +93,13 @@ func (p Parser) Parse(ctx context.Context, transcript string, c *codifier.Catalo
 			evidence == "" || utf8.RuneCountInString(strings.TrimSpace(entry.Source)) > 1000 || !strings.Contains(normalized, " "+evidence+" ") {
 			return Parsed{}, parseFailure
 		}
-		result.Requests = append(result.Requests, domain.Request{Code: code, Quantity: *entry.Quantity})
+		confidence, _ := entry.Confidence.Float64()
+		quantity, ok := inferQuantity(transcript, entry.Source, catalogItem)
+		if !ok || confidence < 0.8 || !quantity.Equal(*entry.Quantity) {
+			result.Unmatched = append(result.Unmatched, entry.Source)
+			continue
+		}
+		result.Items = append(result.Items, ParsedItem{Code: code, Source: entry.Source, Quantity: quantity, Confidence: confidence})
 	}
 	for _, phrase := range decoded.Unmatched {
 		if phrase == nil {
@@ -95,6 +107,20 @@ func (p Parser) Parse(ctx context.Context, transcript string, c *codifier.Catalo
 		}
 		result.Unmatched = append(result.Unmatched, strings.TrimSpace(*phrase))
 	}
+	counts := make(map[string]int)
+	for _, item := range result.Items {
+		counts[item.Code]++
+	}
+	unique := result.Items[:0]
+	for _, item := range result.Items {
+		if counts[item.Code] > 1 {
+			result.Unmatched = append(result.Unmatched, item.Source)
+			continue
+		}
+		unique = append(unique, item)
+		result.Requests = append(result.Requests, domain.Request{Code: item.Code, Quantity: item.Quantity})
+	}
+	result.Items = unique
 	return result, nil
 }
 

@@ -3,6 +3,7 @@ package extrawork
 import (
 	"context"
 	"fmt"
+	"github.com/leksika1/master-kassa/go/internal/llm"
 	"regexp"
 	"strconv"
 	"strings"
@@ -121,6 +122,9 @@ func (b *Bot) say(ctx context.Context, chatID int64, text string) error {
 }
 
 func (b *Bot) showProposal(ctx context.Context, msg Message, session *Session, text string) error {
+	if err := llm.Admit(ctx); err != nil {
+		return err
+	}
 	orderID := session.Data.id("order_id")
 	proposal, err := b.service.Propose(ctx, orderID, msg.action(text))
 	if err != nil {
@@ -189,6 +193,12 @@ func (b *Bot) findingVoice(ctx context.Context, msg Message, session *Session) e
 	if b.voice == nil {
 		return fmt.Errorf("extra-work voice input is not configured")
 	}
+	if err := b.service.store.InTx(ctx, func(tx Tx) error {
+		_, err := tx.MasterOrder(ctx, b.service.businessID, session.Data.id("order_id"), msg.Actor)
+		return err
+	}); err != nil {
+		return err
+	}
 	audio, err := b.voice.Download(ctx, msg.Voice.ID)
 	if err != nil {
 		return err
@@ -233,6 +243,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg Message, session *Session) 
 	case findingState:
 		return true, b.showProposal(ctx, msg, session, msg.Text)
 	case answerState:
+		if msg.ReplyTo == 0 || msg.ReplyTo != session.Data.id("prompt_id") {
+			return true, b.say(ctx, msg.ChatID, "Ответьте на сообщение бота с просьбой написать ответ клиенту.")
+		}
 		if err := b.service.Answer(ctx, session.Data.id("order_id"), session.Data.id("question_id"), msg.action(msg.Text)); err != nil {
 			return true, err
 		}
@@ -315,9 +328,13 @@ func (b *Bot) extraCallback(ctx context.Context, cb Callback, session *Session) 
 	case "x_answer":
 		err = b.service.CheckQuestion(ctx, cb.OrderID, target, cb.Actor)
 		if err == nil {
-			session.State, session.Data = answerState, Details{"order_id": cb.OrderID, "question_id": target}
+			sent, sendErr := b.messenger.Send(ctx, cb.ChatID, "Напишите ответ клиенту в ответ на это сообщение.", Markup{ForceReply: true})
+			if sendErr != nil {
+				return sendErr
+			}
+			session.State, session.Data = answerState, Details{"order_id": cb.OrderID, "question_id": target, "prompt_id": sent}
+			return b.messenger.AnswerCallback(ctx, cb.ID)
 		}
-		prompt = "Напишите ответ клиенту."
 	}
 	if err != nil {
 		return err

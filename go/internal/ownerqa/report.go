@@ -48,9 +48,10 @@ func (p Period) contains(t time.Time) bool {
 }
 
 type report struct {
-	data    map[string]any
-	text    string
-	metrics map[string]string
+	data        map[string]any
+	text        string
+	metrics     map[string]string
+	metricOrder []string
 }
 
 func money(value decimal.Decimal) string {

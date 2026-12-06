@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/leksika1/master-kassa/go/internal/llm"
 	"regexp"
 	"slices"
 	"strconv"
@@ -119,10 +120,13 @@ func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction)
 		return 0, FlowError("Опишите проблему сообщением до 4000 символов.")
 	}
 	var id int64
+	modelText := action.Text
 	err := s.store.Transaction(ctx, func(tx Tx) error {
-		if _, err := s.clientOrder(tx, orderID, action.Actor); err != nil {
+		order, err := s.clientOrder(tx, orderID, action.Actor)
+		if err != nil {
 			return err
 		}
+		modelText = llm.MaskKnown(action.Text, order.ClientName, order.ClientEmail, order.ClientPhone)
 		existing, err := s.byMessage(tx, action, orderID)
 		if err != nil {
 			return err
@@ -141,7 +145,10 @@ func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction)
 		return id, err
 	}
 	tools := s.newTools(orderID, s.clock.Now())
-	value, err := s.investigate(ctx, action.Text, tools)
+	if err := llm.Admit(ctx); err != nil {
+		return 0, err
+	}
+	value, err := s.investigate(ctx, modelText, tools)
 	if err != nil && !errors.Is(err, errInvestigationUnavailable) {
 		return 0, err
 	}
@@ -202,7 +209,8 @@ func (s *Service) proposalDetails(ctx context.Context, orderID int64, value *pro
 	details = withFields(details, map[string]any{
 		"state": proposed, "decision": value.Decision, "payment_ref": value.PaymentRef,
 		"line_indexes": value.LineIndexes, "warranty_category": value.WarrantyCategory,
-		"owner_text": value.OwnerText, "client_text": value.ClientText, "warranty": s.rule(value.WarrantyCategory),
+		"owner_text": fmt.Sprintf("Изучены данные заказа №%d и правила гарантии.", orderID),
+		"warranty":   s.rule(value.WarrantyCategory),
 	})
 	if !isRefund(value.Decision) {
 		return details, nil
@@ -461,8 +469,7 @@ func (s *Service) Change(ctx context.Context, claimID int64, version int, action
 		r.claim.Details = withFields(withFields(r.claim.Details, s.refundDetails(amount, lines)), map[string]any{
 			"version": version + 1, "state": proposed, "decision": decision, "line_indexes": indexes,
 			"owner_text": "Состав возврата изменён владельцем.", "warranty_category": category, "warranty": s.rule(category),
-			"client_text": "По претензии согласован возврат за выбранные позиции.",
-			"edited_by":   action.Actor, "edit_message_id": action.MessageID,
+			"edited_by": action.Actor, "edit_message_id": action.MessageID,
 		})
 		if err := tx.SaveApproval(*r.claim); err != nil {
 			return err
@@ -643,13 +650,25 @@ func (s *Service) Reject(ctx context.Context, claimID int64, version int, action
 	})
 }
 
+func claimResolutionText(order int64, decision string) string {
+	message := map[string]string{
+		redo:                "владелец предложил повторный осмотр. Свяжитесь с сервисом, чтобы выбрать время.",
+		reject:              "владелец отклонил претензию. За подробностями обратитесь в сервис.",
+		"proposal_rejected": "владелец отклонил предложенное решение. Уточните дальнейшие действия в сервисе.",
+	}[decision]
+	if message == "" {
+		message = "владелец рассмотрел претензию. За подробностями обратитесь в сервис."
+	}
+	return fmt.Sprintf("По заказу №%d %s", order, message)
+}
 func closeClaim(tx Tx, r ownerClaim, action HumanAction, accept bool) error {
 	state, tool, reason := rejected, "claim_reject", "owner_rejected_proposal"
-	message := "Владелец отклонил предложенное решение. Свяжитесь с сервисом, чтобы уточнить дальнейшие действия."
+	decision := "proposal_rejected"
 	if accept {
-		state, tool, reason = approved, "claim_approve", field[string](r.claim.Details, "decision")
-		message = field[string](r.claim.Details, "client_text")
+		decision = field[string](r.claim.Details, "decision")
+		state, tool, reason = approved, "claim_approve", decision
 	}
+	message := claimResolutionText(r.order.ID, decision)
 	r.claim.Details = withFields(r.claim.Details, map[string]any{
 		"state": state, "decided_by": action.Actor, "decision_message_id": action.MessageID,
 	})
@@ -660,6 +679,6 @@ func closeClaim(tx Tx, r ownerClaim, action HumanAction, accept bool) error {
 		return err
 	}
 	return notify(tx, r.order.ID, r.claim.Actor, "claim_resolution", strconv.FormatInt(r.claim.ID, 10), fields(map[string]any{
-		"claim_id": r.claim.ID, "message": message,
+		"claim_id": r.claim.ID, "decision": decision, "message": message,
 	}))
 }

@@ -28,6 +28,20 @@ func (m *Money) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+type Quantity struct{ decimal.Decimal }
+
+func (q *Quantity) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode || (node.Tag != "!!str" && node.Tag != "!!int" && node.Tag != "!!float") {
+		return fmt.Errorf("line %d: invalid quantity", node.Line)
+	}
+	amount, err := decimal.NewFromString(strings.TrimSpace(node.Value))
+	if err != nil || !domain.ValidQuantity(amount) {
+		return fmt.Errorf("line %d: invalid quantity", node.Line)
+	}
+	q.Decimal = amount
+	return nil
+}
+
 type Business struct {
 	Name                 string `yaml:"name"`
 	Niche                string `yaml:"niche"`
@@ -36,15 +50,17 @@ type Business struct {
 	OwnerRefundThreshold *Money `yaml:"owner_refund_threshold"`
 }
 type Item struct {
-	Code           string   `yaml:"code"`
-	Name           string   `yaml:"name"`
-	Synonyms       []string `yaml:"synonyms"`
-	Unit           string   `yaml:"unit"`
-	Price          Money    `yaml:"price"`
-	VATCode        int      `yaml:"vat_code"`
-	PaymentSubject string   `yaml:"payment_subject"`
-	Category       string   `yaml:"category"`
-	Diagnostics    bool     `yaml:"diagnostics"`
+	Code           string    `yaml:"code"`
+	Name           string    `yaml:"name"`
+	Synonyms       []string  `yaml:"synonyms"`
+	Unit           string    `yaml:"unit"`
+	Price          Money     `yaml:"price"`
+	VATCode        int       `yaml:"vat_code"`
+	PaymentSubject string    `yaml:"payment_subject"`
+	Category       string    `yaml:"category"`
+	MinQuantity    *Quantity `yaml:"min_quantity"`
+	MaxQuantity    *Quantity `yaml:"max_quantity"`
+	Diagnostics    bool      `yaml:"diagnostics"`
 }
 type Warranty struct {
 	Days              *int   `yaml:"days"`
@@ -195,9 +211,15 @@ func (c *Catalog) validate() error {
 			}
 			c.Synonyms[term] = item.Code
 		}
+		if item.MinQuantity != nil && item.MaxQuantity != nil && item.MinQuantity.GreaterThan(item.MaxQuantity.Decimal) {
+			return fmt.Errorf("%s: min_quantity больше max_quantity", item.Code)
+		}
 		if item.Diagnostics {
 			if c.Diagnostics.Code != "" {
 				return fmt.Errorf("Отметьте ровно одну позицию diagnostics: true")
+			}
+			if !item.AllowsQuantity(decimal.NewFromInt(1)) {
+				return fmt.Errorf("%s: диапазон диагностики должен включать 1", item.Code)
 			}
 			if item.PaymentSubject != "service" {
 				return fmt.Errorf("Диагностика должна быть услугой")
@@ -212,6 +234,11 @@ func (c *Catalog) validate() error {
 	return nil
 }
 
+func (i Item) AllowsQuantity(q decimal.Decimal) bool {
+	return domain.ValidQuantity(q) && (i.MinQuantity == nil || q.GreaterThanOrEqual(i.MinQuantity.Decimal)) &&
+		(i.MaxQuantity == nil || q.LessThanOrEqual(i.MaxQuantity.Decimal))
+}
+
 func (c *Catalog) Estimate(requests []domain.Request) ([]domain.Line, error) {
 	if len(requests) < 1 || len(requests) > 100 {
 		return nil, fmt.Errorf("В смете должно быть от 1 до 100 позиций.")
@@ -221,6 +248,9 @@ func (c *Catalog) Estimate(requests []domain.Request) ([]domain.Line, error) {
 		item, ok := c.ByCode[request.Code]
 		if !ok {
 			return nil, fmt.Errorf("Неизвестный код «%s».", request.Code)
+		}
+		if !item.AllowsQuantity(request.Quantity) {
+			return nil, fmt.Errorf("Недопустимое количество для «%s».", request.Code)
 		}
 		total, err := domain.CheckLine(request.Code, request.Quantity, item.Price.Decimal)
 		if err != nil {

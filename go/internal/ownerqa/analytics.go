@@ -329,6 +329,7 @@ func (a analytics) revenue(ctx context.Context, p Period, purpose, groupBy, cate
 	}
 	values := make(map[string]any)
 	metrics := make(map[string]string)
+	var metricOrder []string
 	var summaries []string
 	for _, bucket := range []struct {
 		key, title string
@@ -348,16 +349,18 @@ func (a analytics) revenue(ctx context.Context, p Period, purpose, groupBy, cate
 			avgText = fmt.Sprintf("Средний чек: %s.", money(average(total, count)))
 		}
 		summary := details(totalText+" "+avgText, groups)
+		metricOrder = append(metricOrder, bucket.key+"_total_and_count", bucket.key+"_average_check")
 		metrics[bucket.key+"_total_and_count"] = totalText
 		metrics[bucket.key+"_average_check"] = bucket.title + ". " + avgText
 		if len(groups) > 0 {
+			metricOrder = append(metricOrder, bucket.key+"_breakdown")
 			metrics[bucket.key+"_breakdown"] = summary
 		}
 		summaries = append(summaries, summary)
 	}
 	text := strings.Join(summaries, "\n")
 	metrics["summary"] = text
-	return report{data: map[string]any{"by_time": values}, text: text, metrics: metrics}, nil
+	return report{data: map[string]any{"by_time": values}, text: text, metrics: metrics, metricOrder: append(metricOrder, "summary")}, nil
 }
 
 func (a analytics) revenueValues(rows []RevenueRow, groupBy, category string) (map[string]any, int, decimal.Decimal, []string) {

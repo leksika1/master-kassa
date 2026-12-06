@@ -94,6 +94,21 @@ func externalRefundKey(paymentID int, refundID string) string {
 	return fmt.Sprintf("%d:%x", paymentID, sha256.Sum256([]byte(refundID)))
 }
 
+func (g *Guard) CheckRefundBalance(ctx context.Context, q db.Queryer, orderID, paymentID int, amount decimal.Decimal, indexes []int) error {
+	order, err := db.LockOrder(ctx, q, orderID)
+	if err != nil {
+		return err
+	}
+	payment, err := db.GetPayment(ctx, q, paymentID)
+	if err != nil {
+		return err
+	}
+	if order == nil || !refundable(order, payment) {
+		return Violation("refund_payment")
+	}
+	return g.checkRefundBalance(ctx, q, order, payment, amount, indexes)
+}
+
 func (g *Guard) checkRefundBalance(ctx context.Context, q db.Queryer, order *db.Order, payment *db.Operation, amount decimal.Decimal, indexes []int) error {
 	external, err := g.externalRefunds(ctx, q, order, payment)
 	if err != nil {

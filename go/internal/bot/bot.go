@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/leksika1/master-kassa/go/internal/claims"
+	"github.com/leksika1/master-kassa/go/internal/extrawork"
+	"github.com/leksika1/master-kassa/go/internal/llm"
 	"github.com/leksika1/master-kassa/go/internal/mcp"
 	"github.com/leksika1/master-kassa/go/internal/rules"
 	"github.com/leksika1/master-kassa/go/internal/services"
@@ -17,14 +20,16 @@ import (
 )
 
 type Runtime struct {
-	API     *API
-	BotName string
-	Orders  *services.Orders
-	Billing *services.Billing
-	Poller  *worker.Poller
-	Speech  stt.Transcriber
-	Fake    *mcp.Fake
-	state   map[int64]*dialog
+	API      *API
+	BotName  string
+	Orders   *services.Orders
+	Billing  *services.Billing
+	Poller   *worker.Poller
+	Speech   stt.Transcriber
+	Fake     *mcp.Fake
+	state    map[int64]*dialog
+	features *featureRoutes
+	limits   llm.RequestLimits
 }
 type dialog struct {
 	kind, name, contact string
@@ -73,6 +78,24 @@ func (r *Runtime) handle(ctx context.Context, update Update) {
 		if cb.Message == nil || cb.Message.Chat.Type != "private" || cb.From.ID <= 0 {
 			return
 		}
+		ctx, release := r.limits.Update(ctx, cb.From.ID)
+		defer release()
+		if r.features != nil {
+			handled, err := r.features.callback(ctx, cb)
+			if err != nil {
+				r.sendError(ctx, cb.Message.Chat.ID, err)
+			}
+			if handled || err != nil {
+				if err == nil && cb.Data != "" && r.features.session(cb.Message.Chat.ID).State() != "" {
+					delete(r.state, cb.Message.Chat.ID)
+				}
+				if err != nil {
+					_ = r.API.answer(ctx, cb.ID)
+				}
+				r.features.prune(cb.Message.Chat.ID)
+				return
+			}
+		}
 		parts := strings.Split(cb.Data, ":")
 		if len(parts) != 4 || parts[0] != "mk" {
 			return
@@ -94,6 +117,8 @@ func (r *Runtime) handle(ctx context.Context, update Update) {
 	if m == nil || m.Chat.Type != "private" || m.From == nil || m.From.ID <= 0 {
 		return
 	}
+	ctx, release := r.limits.Update(ctx, m.From.ID)
+	defer release()
 	if err := r.message(ctx, m); err != nil {
 		r.sendError(ctx, m.Chat.ID, err)
 	}
@@ -106,7 +131,12 @@ func (r *Runtime) sendError(ctx context.Context, chat int64, err error) {
 	text := "Действие не выполнено. Попробуйте ещё раз или обратитесь к мастеру."
 	var violation rules.Violation
 	var flow services.FlowError
-	if errors.As(err, &violation) || errors.As(err, &flow) {
+	var extraFlow extrawork.FlowError
+	var extraGuard *extrawork.GuardViolation
+	var claimFlow claims.FlowError
+	var claimGuard *claims.GuardViolation
+	var rateLimit llm.RateLimitError
+	if errors.As(err, &violation) || errors.As(err, &flow) || errors.As(err, &extraFlow) || errors.As(err, &extraGuard) || errors.As(err, &claimFlow) || errors.As(err, &claimGuard) || errors.As(err, &rateLimit) {
 		text = err.Error()
 	} else {
 		slog.Error("bot_update_failed", "type", fmt.Sprintf("%T", err))
@@ -173,12 +203,28 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 			return r.newOrder(ctx, m)
 		case "/orders":
 			return r.activeOrders(ctx, m)
-		case "/owner", "/reconcile", "/reconcile_refund":
+		case "/owner", "/reconcile":
 			return r.owner(ctx, m, name, args)
+		}
+		if r.features != nil {
+			command := strings.TrimPrefix(name, "/")
+			if h := r.features.commands[command]; h != nil {
+				delete(r.state, m.Chat.ID)
+				defer r.features.prune(m.Chat.ID)
+				return h(ctx, m, args, r.features.session(m.Chat.ID))
+			}
+			if command == "ask" || command == "digest" || command == "unpaid" {
+				copy := *m
+				copy.Text = args
+				return r.features.ownerMessage(ctx, &copy, command, state != nil)
+			}
 		}
 		return nil
 	}
 	if state == nil {
+		if r.features != nil {
+			return r.features.text(ctx, m)
+		}
 		return nil
 	}
 	switch state.kind {

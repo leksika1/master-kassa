@@ -214,7 +214,7 @@ type toolError struct {
 
 func (e *toolError) Error() string { return e.message }
 
-func (t ownerTools) run(ctx context.Context, name, arguments string) (report, error) {
+func (t ownerTools) run(ctx context.Context, name, arguments string, scopes ...questionScope) (report, error) {
 	schema, ok := toolSchemas[name]
 	if !ok {
 		err := t.analytics.store.Audit(ctx, AuditEvent{Tool: "owner_qa_tool", Reason: "read_tool_not_allowed"})
@@ -224,12 +224,18 @@ func (t ownerTools) run(ctx context.Context, name, arguments string) (report, er
 		return report{}, &toolError{"Запрещено. Доступны только инструменты чтения из списка.", true}
 	}
 	p, ok := parseParams(schema, arguments)
-	if !ok {
+	if !ok || (name == "revenue" && !t.analytics.hasCategory(p.text["category"])) {
 		err := t.analytics.store.Audit(ctx, AuditEvent{Tool: name, Reason: "invalid_analytics_filters"})
 		if err != nil {
 			return report{}, err
 		}
 		return report{}, &toolError{"Неверные параметры. Проверьте схему инструмента.", false}
+	}
+	if len(scopes) > 0 && !scopes[0].allows(name, p) {
+		if err := t.analytics.store.Audit(ctx, AuditEvent{Tool: name, Reason: "report_scope_mismatch"}); err != nil {
+			return report{}, err
+		}
+		return report{}, errScope
 	}
 	if err := t.analytics.store.Audit(ctx, AuditEvent{Tool: name, Allowed: true, Reason: "owner_analytics"}); err != nil {
 		return report{}, err
@@ -244,6 +250,17 @@ func (t ownerTools) run(ctx context.Context, name, arguments string) (report, er
 	return result, err
 }
 
+func (a analytics) hasCategory(category string) bool {
+	if category == "" {
+		return true
+	}
+	for _, value := range a.categories {
+		if value == category {
+			return true
+		}
+	}
+	return false
+}
 func encodePayload(payload any) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

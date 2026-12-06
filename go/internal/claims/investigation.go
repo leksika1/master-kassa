@@ -1,6 +1,7 @@
 package claims
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,15 +34,17 @@ type proposal struct {
 func parseProposal(content string) (proposal, bool) {
 	var value proposal
 	var data Fields
-	if json.Unmarshal([]byte(content), &data) != nil || len(data) != 6 {
+	if json.Unmarshal([]byte(content), &data) != nil {
 		return value, false
 	}
-	for _, key := range []string{"decision", "payment_ref", "line_indexes", "warranty_category", "owner_text", "client_text"} {
+	for _, key := range []string{"decision", "payment_ref", "line_indexes", "warranty_category"} {
 		if _, exists := data[key]; !exists {
 			return value, false
 		}
 	}
-	if json.Unmarshal(raw(data), &value) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw(data)))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&value) != nil {
 		return value, false
 	}
 	if _, ok := strictIndexes(data["line_indexes"]); !ok || len(value.LineIndexes) > 100 {
@@ -68,7 +71,7 @@ func parseProposal(content string) (proposal, bool) {
 	value.OwnerText = strings.TrimSpace(value.OwnerText)
 	value.ClientText = strings.TrimSpace(value.ClientText)
 	for _, explanation := range []string{value.OwnerText, value.ClientText} {
-		if explanation == "" || utf8.RuneCountInString(explanation) > 500 || moneyInText.MatchString(explanation) {
+		if utf8.RuneCountInString(explanation) > 500 || moneyInText.MatchString(explanation) {
 			return value, false
 		}
 	}

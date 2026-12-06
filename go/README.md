@@ -1,62 +1,69 @@
 # Мастер-Касса на Go
 
-Фаза G1 переносит основной платёжный сценарий Telegram-бота с Python на Go. Бинарник использует существующую схему PostgreSQL. Версии схемы ведёт Alembic.
+Go-бот использует ту же PostgreSQL-схему и конфигурацию, что и Python-версия. Команды Telegram, допработы, претензии и кабинет владельца работают через один диспетчер. Один фоновый цикл опрашивает платежи и возвраты, восстанавливает выдачу ссылок по допработам и запускает сводку. Доставка Telegram обрабатывает очередь отдельно. Записи в ЮKassa выполняются через RulesGuard.
 
-## Запуск
+## Сборка и запуск
 
-Из корня репозитория примените миграции Python командой `python -m alembic upgrade head` к целевой БД. Затем выполните в PowerShell:
+Примените миграции из актуальной Python-версии к целевой PostgreSQL через `python -m alembic upgrade head`. Из корня worktree соберите и запустите бот.
 
 ```powershell
 Set-Location go
 . ./env.ps1
-go build -o .cache/master-kassa.exe ./cmd/master-kassa
-./.cache/master-kassa.exe
+go mod download
+go build -o bin/master-kassa.exe ./cmd/master-kassa
+./bin/master-kassa.exe
 ```
 
-Можно передать настройки через переменные окружения или корневой `.env`. Бот использует те же имена переменных, что и Python. Для запуска нужны `TELEGRAM_BOT_TOKEN`, `MASTER_TG_IDS` и доступ к мигрированной БД. `OWNER_TG_IDS` задаёт доступ к кабинету и ручной сверке. Свой кодификатор можно указать в `CODIFIER_PATH`.
+`env.ps1` размещает кэш модулей и сборки в `go/.cache`. Бот читает переменные окружения и корневой `.env`. Из корня репозитория соберите контейнер командой `docker build -f go/Dockerfile -t master-kassa-go .`. Для распознавания в distroless-образе используйте `STT_MODE=api`.
 
-| Настройка | Назначение |
+| Переменные | Назначение |
 | --- | --- |
-| `DATABASE_URL` | PostgreSQL DSN. Поддерживается форма `postgresql+asyncpg://` из Python-конфига. Без DSN используются `DATABASE_HOST` и `POSTGRES_PASSWORD`. |
-| `MCP_MODE=fake` | Демонстрационные платежи, счета и чеки. В Telegram появляется кнопка «Оплатить в демо». |
-| `MCP_MODE=real` | Реальный MCP. Требует `YOOKASSA_MCP_TOKEN`, `LLM_API_KEY` и `LLM_MODEL`. |
-| `MCP_TOOLS_SCHEMA` | Путь к снимку `tools/list`, например `docs/mcp_write_contract.json`. Необязательные поля включаются для каждого инструмента отдельно. |
-| `MCP_URL`, `TELEGRAM_API_BASE` | Замена адресов MCP и Bot API для стендов и black-box тестов. |
-| `TELEGRAM_PROXY`, `LLM_PROXY` | Явные HTTP, HTTPS или SOCKS5-прокси. Первый используется для Telegram. Второй используется для LLM и API STT. MCP соединяется напрямую. |
-| `STT_MODE=api` | Запросы `audio/transcriptions`. Требует `STT_API_KEY`. Поддерживает `STT_BASE_URL` и `STT_MODEL`, по умолчанию `whisper-1`. |
-| `STT_MODE=local` | Локальный `faster-whisper` через установленный Python. Можно указать путь к нему в `STT_PYTHON`. Применяются `STT_MODEL`, `STT_DEVICE` и `STT_COMPUTE_TYPE`. Модель загружается в отдельном процессе для каждой записи. |
+| `DATABASE_URL` | DSN PostgreSQL, включая `postgresql+asyncpg://`. При пустом DSN используются `DATABASE_HOST` и `POSTGRES_PASSWORD`. |
+| `BUSINESS_KEY`, `CODIFIER_PATH` | Ключ сервиса и путь к его YAML-кодификатору. По умолчанию `demo` и `codifiers/auto_service.yaml`. |
+| `TELEGRAM_BOT_TOKEN`, `MASTER_TG_IDS`, `OWNER_TG_IDS` | Токен и списки Telegram ID через запятую. В реальном режиме требуется хотя бы один владелец. |
+| `TELEGRAM_API_BASE`, `TELEGRAM_PROXY` | Адрес Telegram Bot API и явный прокси HTTP, HTTPS или SOCKS5. |
+| `MCP_MODE`, `YOOKASSA_MCP_TOKEN`, `PRODUCTION` | `fake` включает демооплату. `real` требует токен MCP и настройки LLM. `PRODUCTION=true` требует реальный режим. |
+| `MCP_URL`, `MCP_TOOLS_SCHEMA`, `PAYMENT_RETURN_URL` | Адрес MCP, снимок схемы аргументов и адрес возврата после оплаты. |
+| `MCP_TIMEOUT_SECONDS`, `MCP_READ_ATTEMPTS` | Таймаут MCP и число попыток чтения. По умолчанию 12 секунд и 3 попытки. |
+| `LLM_API_KEY`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_PROXY` | Настройки OpenAI-совместимых Chat Completions. Прокси используется для LLM и API STT. |
+| `STT_MODE`, `STT_API_KEY`, `STT_BASE_URL`, `STT_MODEL` | `api` вызывает `audio/transcriptions` и требует ключ. Модель по умолчанию `whisper-1`. |
+| `STT_DEVICE`, `STT_COMPUTE_TYPE`, `STT_CPU_THREADS`, `STT_TIMEOUT_SECONDS`, `STT_PYTHON` | В режиме `local` Go запускает `faster-whisper` в отдельном процессе для каждой записи. `STT_PYTHON` задаёт путь к Python с установленной моделью. По умолчанию используются `large-v3-turbo`, `int8` и таймаут 30 секунд на запуск процесса, загрузку модели и распознавание. |
+| `POLL_SECONDS`, `REMINDER_HOURS` | Интервал сверки и задержка напоминания. По умолчанию 5 секунд и 24 часа. |
+| `OWNER_DIGEST_ENABLED`, `OWNER_DIGEST_TIME` | Автоматическая сводка владельцу. Время московское, по умолчанию 09:00. |
 
-Проверка кодификаторов и Go-модуля:
+## Проверки
 
 ```powershell
-go run ./cmd/codifier-check ../codifiers/auto_service.yaml ../codifiers/appliance_repair.yaml
+Set-Location go
+. ./env.ps1
 go build ./...
 go vet ./...
 go test ./...
+go run ./cmd/codifier-check ../codifiers/auto_service.yaml ../codifiers/appliance_repair.yaml
 ```
 
-Тесты RulesGuard с PostgreSQL запускаются при заданном `GO_TEST_DATABASE_URL` или `E2E_DATABASE_URL`. Укажите тестовую БД после применения Alembic. Тесты создают собственные сервисы и удаляют их записи при завершении. Без DSN эти тесты пропускаются с сообщением о причине. Black-box набор принимает путь к Go-бинарнику через `E2E_BOT_CMD`.
+Для тестов RulesGuard с PostgreSQL задайте `GO_TEST_DATABASE_URL` и примените Alembic к тестовой базе. Из Python-worktree `release` запустите тот же black-box набор, установив `E2E_BOT_CMD` на собранный Go-бинарник и направив `TMP` и `TEMP` в доступную для записи папку.
 
-Сборка образа выполняется из корня репозитория командой `docker build -f go/Dockerfile -t master-kassa-go .`. Образ содержит Go-бинарник, оба кодификатора и JSON-контракт MCP. Для распознавания в distroless-образе используется `STT_MODE=api`.
+```powershell
+$env:PYTHONPATH = "$PWD/src"
+$env:E2E_BOT_CMD = '["C:/Users/Lenovo/Desktop/master-kassa-wt/go-int/go/bin/master-kassa.exe"]'
+python -m pytest -q -p no:cacheprovider tests/e2e
+```
 
-## Состояние переноса
+Тестовый процесс создаёт временные базы, применяет миграции `release` и поднимает имитации Telegram, OpenAI и ЮKassa. Для уже запущенного тестового кластера задайте `E2E_DATABASE_URL`.
 
-| Возможность Python-бэкенда | Статус в Go |
-| --- | --- |
-| Конфигурация через env и `.env`, несколько кодификаторов, роли мастера и владельца | Перенесено. |
-| Приёмка заказа, email или телефон для чека, QR и привязка клиента, активные заказы | Перенесено. |
-| Диагностика, согласие получать ссылки, необязательное сохранение карты | Перенесено. |
-| Выбор суммы лимита, ввод своей суммы, отдельное подтверждение безлимитного режима, защита от устаревшей кнопки | Перенесено. |
-| Голосовой и текстовый ввод сметы, OpenAI-совместимые LLM/STT, локальный STT, разбор без LLM, ручная правка и подтверждение ревизии | Перенесено. Локальный STT требует отдельного Python-окружения. |
-| Точные суммы в рублях, свёртка дробного количества, позиции чека и счёта | Перенесено. |
-| Начало и завершение работ, счёт, явное согласие на сохранённую карту, повтор после отмены, закрытие заказа | Перенесено. |
-| RulesGuard для диагностики, итогового счёта, карты, допработ, лимита и возврата, аудит и резервирование под блокировкой заказа | Перенесено. |
-| MCP ЮKassa, Streamable HTTP и SSE, подстановка аргументов из схемы, валидация, повтор чтения, демонстрационный провайдер | Перенесено. |
-| Опрос платежей, счетов, возвратов и чеков, напоминания, сбои регистрации, очередь Telegram, измерение времени до итоговой ссылки | Перенесено. |
-| Сверка неизвестного платежа, ручная команда `/reconcile`, кабинет `/owner` и привязка позиций внешнего возврата через `/reconcile_refund` | Перенесено. |
-| Предложение и завершение допработ, разбор ответа клиента, запрос при частичном согласии, уведомления допработ, списание в оркестрации G2 | Не перенесено. G2. |
-| Приём претензии, гарантийное расследование, выбор платежа и позиций, предложение и утверждение владельцем, статусы претензии | Не перенесено. G3. В G1 доступны проверка, исполнение и опрос возврата на основании уже записанного одобрения. |
-| `/ask`, отчёты по выручке, причинам возвратов и задолженности, расписание дайджеста | Не перенесено. G4. |
+## Покрытие сценариев
 
-`pgxpool` даёт транзакции и блокировки PostgreSQL. `shopspring/decimal` сохраняет суммы без округления через float. `yaml.v3` читает исходные YAML, официальный MCP Go SDK ведёт протокол и транспорт, `net/http` обслуживает Telegram, LLM и STT. Доставка Telegram управляет своим URL, прокси и обработкой лимита запросов. PNG для QR создаёт `go-qrcode`. Логи пишет `slog`.
+| Сценарий | Пакеты Go | Покрытие в `tests/e2e` |
+| --- | --- | --- |
+| Приёмка, QR, доступ мастера, смета из голоса или текста, ручная правка, границы количества | `bot`, `services`, `codifier`, `llm`, `stt` | `test_master.py`, общие сценарии `flows.py` |
+| Диагностика, счёт, явное согласие на карту, чек и повтор оплаты | `services`, `rules`, `mcp`, `worker` | `test_client.py` |
+| Лимит, согласие клиента, выполнение допработ, списание, отказ и закрытие заказа | `extrawork`, `services`, `rules`, `worker` | `test_extra_work.py` |
+| Претензия, гарантия, выбор позиций и оплата возврата по подтверждению владельца | `claims`, `rules`, `services` | `test_claims.py` |
+| Сверка внешнего возврата, проверка подменённого callback и ограничение инструментов претензии | `claims`, `rules`, `llm` | `test_claims.py`, `test_security.py` |
+| Выручка, задолженность, причины возвратов, команды и ежедневная сводка владельца | `ownerqa`, `bot`, `worker` | `test_owner.py` |
+| Потерянный ответ ЮKassa, некорректная страница MCP, перезапуск и повтор после Telegram `retry_after` | `bot`, `mcp`, `rules`, `worker` | `test_resilience.py` |
 
+Перед отправкой очередь перепроверяет роль получателя. Поля `delivery_uncertain_at` и `delivered_parts` фиксируют попытку и подтверждённые части сообщения. При неоднозначном исходе запись остаётся в журнале для сверки. Если в БД применена `20261206_access`, очередь сохраняет роли в `recipient_role`, а доставка сводки использует `business_participants` и `digest_deliveries`. Схема до `20261206_access` поддерживает прежний формат очереди и записей сводки.
+
+Go использует PostgreSQL. Режим демо с SQLite доступен в Python. Покрытие Go измеряется средствами Go отдельно от `pytest-cov`. Для локального STT в Go требуется Python с `faster-whisper`. API STT проверяется black-box сценарием с голосовым сообщением.

@@ -20,10 +20,11 @@ type Business struct {
 }
 
 type Order struct {
-	ID, BusinessID, ClientTelegramID int64 // ClientTelegramID is zero for SQL NULL.
-	Status                           string
-	CreatedAt                        time.Time
-	DiagnosticsDoneAt, DoneAt        *time.Time
+	ID, BusinessID, ClientTelegramID     int64 // ClientTelegramID is zero for SQL NULL.
+	Status                               string
+	CreatedAt                            time.Time
+	DiagnosticsDoneAt, DoneAt            *time.Time
+	ClientName, ClientEmail, ClientPhone string
 }
 
 type OrderChoice struct {

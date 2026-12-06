@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/leksika1/master-kassa/go/internal/llm"
 )
@@ -75,12 +77,16 @@ func (s API) request(ctx context.Context, body []byte, contentType string) (stri
 	return result.Text, resp.StatusCode, err
 }
 
-type Local struct{ Model, Device, ComputeType string }
+type Local struct {
+	Model, Device, ComputeType string
+	CPUThreads                 int
+	Timeout                    time.Duration
+}
 
 const transcribeScript = `import io, sys
 from faster_whisper import WhisperModel
-model = WhisperModel(sys.argv[1], device=sys.argv[2], compute_type=sys.argv[3])
-segments, _ = model.transcribe(io.BytesIO(sys.stdin.buffer.read()), language="ru", vad_filter=True)
+model = WhisperModel(sys.argv[1], device=sys.argv[2], compute_type=sys.argv[3], cpu_threads=int(sys.argv[4]))
+segments, _ = model.transcribe(io.BytesIO(sys.stdin.buffer.read()), language="ru", vad_filter=True, beam_size=1, best_of=1)
 sys.stdout.buffer.write(" ".join(segment.text.strip() for segment in segments).encode("utf-8"))
 `
 
@@ -93,10 +99,15 @@ func (s Local) Transcribe(ctx context.Context, audio []byte) (string, error) {
 	if python == "" {
 		python = "python"
 	}
-	command := exec.CommandContext(ctx, python, "-c", transcribeScript, model, s.Device, s.ComputeType)
+	if s.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.Timeout)
+		defer cancel()
+	}
+	command := exec.CommandContext(ctx, python, "-c", transcribeScript, model, s.Device, s.ComputeType, strconv.Itoa(s.CPUThreads))
 	command.Stdin = bytes.NewReader(audio)
 	output, err := command.Output()
-	if err != nil {
+	if err != nil || strings.TrimSpace(string(output)) == "" {
 		return "", errors.New("Локальное распознавание недоступно. Проверьте модель или пришлите текст.")
 	}
 	return string(output), nil

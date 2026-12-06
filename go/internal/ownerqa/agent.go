@@ -63,6 +63,12 @@ func renderMetrics(content string, metrics map[string]string) (string, bool) {
 }
 
 func ask(ctx context.Context, chat LLM, question string, today time.Time, tools ownerTools) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	scope, err := scopeFor(question, today)
+	if err != nil {
+		return noData, nil
+	}
 	system := strings.ReplaceAll(ownerPrompt, "{today}", today.Format(time.DateOnly))
 	messages := []ChatMessage{{Role: "system", Content: &system}, {Role: "user", Content: &question}}
 	schema := bytes.Clone(toolSchema)
@@ -73,6 +79,9 @@ func ask(ctx context.Context, chat LLM, question string, today time.Time, tools 
 	for range maxTurns {
 		turn, err := chat.ToolTurn(ctx, slices.Clone(messages), schema)
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return noData, nil
+			}
 			return "", ctx.Err()
 		}
 		if err != nil {
@@ -98,7 +107,10 @@ func ask(ctx context.Context, chat LLM, question string, today time.Time, tools 
 		}
 		messages = append(messages, ChatMessage{Role: "assistant", ToolCalls: calls})
 		for _, call := range calls {
-			result, err := tools.run(ctx, call.Function.Name, call.Function.Arguments)
+			result, err := tools.run(ctx, call.Function.Name, call.Function.Arguments, scope)
+			if errors.Is(err, errScope) {
+				return noData, nil
+			}
 			var payload map[string]any
 			if err != nil {
 				var failure *toolError
@@ -113,17 +125,33 @@ func ask(ctx context.Context, chat LLM, question string, today time.Time, tools 
 					summaries = append(summaries, result.text)
 				}
 				prefix := fmt.Sprintf("m%d.", reportCount)
-				available := make(map[string]string)
+				order := result.metricOrder
 				if len(result.metrics) == 0 {
-					available[prefix+"summary"] = result.text
+					order = []string{"summary"}
 				}
-				for name, value := range result.metrics {
-					available[prefix+name] = value
+				if len(order) == 0 {
+					order = sortedKeys(result.metrics)
 				}
-				for name, value := range available {
-					metrics[name] = value
+				var available bytes.Buffer
+				available.WriteByte('{')
+				for index, name := range order {
+					value := result.metrics[name]
+					if len(result.metrics) == 0 {
+						value = result.text
+					}
+					id := prefix + name
+					metrics[id] = value
+					key, _ := json.Marshal(id)
+					text, _ := json.Marshal(value)
+					if index > 0 {
+						available.WriteByte(',')
+					}
+					available.Write(key)
+					available.WriteByte(':')
+					available.Write(text)
 				}
-				payload = map[string]any{"data": result.data, "metrics": available}
+				available.WriteByte('}')
+				payload = map[string]any{"data": result.data, "metrics": json.RawMessage(available.Bytes())}
 			}
 			content, err := encodePayload(payload)
 			if err != nil {

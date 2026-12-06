@@ -224,6 +224,9 @@ func (s *Service) revise(ctx context.Context, tx Tx, order Order, draft *Approva
 		if !ok {
 			continue
 		}
+		if !s.allowsQuantity(row.Code, qty) {
+			return FlowError(fmt.Sprintf("Недопустимое количество для «%s».", row.Code))
+		}
 		row.Total = row.UnitPrice.Mul(qty).Round(2)
 		if !row.Total.IsPositive() {
 			return FlowError("Стоимость оставшейся позиции меньше копейки. Уточните количество.")

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type Settings struct {
 	LLMBase, LLMKey, LLMModel, LLMProxy                           string
 	STTMode, STTBase, STTKey, STTModel, STTDevice, STTComputeType string
 	PollInterval, ReminderAfter                                   time.Duration
+	STTTimeout                                                    time.Duration
+	STTCPUThreads                                                 int
 	OwnerDigestEnabled                                            bool
 	OwnerDigestTime                                               string
 }
@@ -54,7 +57,7 @@ func Load() (Settings, error) {
 		LLMKey: get("LLM_API_KEY", ""), LLMModel: get("LLM_MODEL", ""), LLMProxy: get("LLM_PROXY", ""),
 		STTMode: get("STT_MODE", "local"), STTBase: get("STT_BASE_URL", ""), STTKey: get("STT_API_KEY", ""),
 		STTModel: get("STT_MODEL", ""), STTDevice: get("STT_DEVICE", "cpu"),
-		STTComputeType: get("STT_COMPUTE_TYPE", "default"), OwnerDigestTime: get("OWNER_DIGEST_TIME", "09:00"),
+		STTComputeType: get("STT_COMPUTE_TYPE", "int8"), OwnerDigestTime: get("OWNER_DIGEST_TIME", "09:00"),
 	}
 	if s.DatabaseURL == "" {
 		u := url.URL{Scheme: "postgresql", User: url.User("master_kassa"), Host: get("DATABASE_HOST", "127.0.0.1") + ":5432", Path: "/master_kassa"}
@@ -86,6 +89,10 @@ func Load() (Settings, error) {
 	if err != nil {
 		return s, errors.New("invalid MASTER_TG_IDS")
 	}
+	s.STTCPUThreads, err = strconv.Atoi(get("STT_CPU_THREADS", strconv.Itoa(runtime.GOMAXPROCS(0))))
+	if err != nil || s.STTCPUThreads < 1 {
+		return s, errors.New("invalid STT_CPU_THREADS")
+	}
 	s.MCPAttempts, err = strconv.Atoi(get("MCP_READ_ATTEMPTS", "3"))
 	if err != nil || s.MCPAttempts < 1 || s.MCPAttempts > 5 {
 		return s, errors.New("invalid MCP_READ_ATTEMPTS")
@@ -96,6 +103,7 @@ func Load() (Settings, error) {
 		target         *time.Duration
 	}{
 		{"MCP_TIMEOUT_SECONDS", "12", time.Second, 120 * time.Second, &s.MCPTimeout},
+		{"STT_TIMEOUT_SECONDS", "30", time.Second, 120 * time.Second, &s.STTTimeout},
 		{"POLL_SECONDS", "5", time.Second, time.Duration(1<<63 - 1), &s.PollInterval},
 		{"REMINDER_HOURS", "24", time.Hour, time.Duration(1<<63-1) / 3, &s.ReminderAfter},
 	} {
@@ -105,6 +113,16 @@ func Load() (Settings, error) {
 			return s, fmt.Errorf("invalid %s", field.name)
 		}
 		*field.target = d
+	}
+	production, err := parseBool(get("PRODUCTION", "false"))
+	if err != nil {
+		return s, errors.New("invalid PRODUCTION")
+	}
+	if production && (s.MCPMode != "real" || strings.TrimSpace(s.MCPToken) == "") {
+		return s, errors.New("Для production укажите MCP_MODE=real и YOOKASSA_MCP_TOKEN.")
+	}
+	if s.MCPMode == "real" && len(s.Owners) == 0 {
+		return s, errors.New("Укажите OWNER_TG_IDS для MCP_MODE=real.")
 	}
 	switch strings.ToLower(strings.TrimSpace(get("OWNER_DIGEST_ENABLED", "false"))) {
 	case "true", "1", "yes", "on", "t", "y":
@@ -119,6 +137,17 @@ func Load() (Settings, error) {
 		}
 	}
 	return s, nil
+}
+
+func parseBool(value string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "1", "yes", "on", "t", "y":
+		return true, nil
+	case "false", "0", "no", "off", "f", "n":
+		return false, nil
+	default:
+		return false, errors.New("invalid boolean")
+	}
 }
 
 func ids(raw string) ([]int64, error) {

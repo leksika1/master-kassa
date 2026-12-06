@@ -5,7 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	storedb "github.com/leksika1/master-kassa/go/internal/db"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,9 +25,14 @@ type PostgreSQL interface {
 }
 
 // PostgresStore implements Store over the shared Alembic schema.
-type PostgresStore struct{ db PostgreSQL }
+type PostgresStore struct {
+	db     PostgreSQL
+	access bool
+}
 
-func NewPostgresStore(db PostgreSQL) *PostgresStore { return &PostgresStore{db: db} }
+func NewPostgresStore(db PostgreSQL, access bool) *PostgresStore {
+	return &PostgresStore{db: db, access: access}
+}
 
 var _ Store = (*PostgresStore)(nil)
 
@@ -254,6 +263,26 @@ func insertAudit(ctx context.Context, db auditWriter, e AuditEvent) error {
 }
 
 func (s *PostgresStore) Audit(ctx context.Context, e AuditEvent) error {
+	if s.access && (e.Tool == DigestSent || e.Tool == DigestRejectedEvent || e.Tool == DigestUnknown) {
+		business, owner, day, retry, err := parseDigestKey(e.Reason)
+		if err != nil {
+			return err
+		}
+		return pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{}, func(tx pgx.Tx) error {
+			var member int
+			err := tx.QueryRow(ctx, "select id from business_participants where business_id=$1 and tg_id=$2", business, owner).Scan(&member)
+			if err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx, `update digest_deliveries set state=$3,retry_at=$4
+     where participant_id=$1 and day=$2::text::date and state=$5`, member, day, e.Tool, retry, DigestAttempt)
+			if err != nil || tag.RowsAffected() == 0 {
+				return err
+			}
+			e.Reason = fmt.Sprintf("participant:%d", member)
+			return insertAudit(ctx, tx, e)
+		})
+	}
 	return insertAudit(ctx, s.db, e)
 }
 
@@ -275,6 +304,9 @@ func latestDigest(ctx context.Context, db rowQueryer, key string) (AuditEvent, e
 }
 
 func (s *PostgresStore) LatestDigest(ctx context.Context, key string) (AuditEvent, error) {
+	if s.access {
+		return latestAccessDigest(ctx, s.db, key)
+	}
 	return latestDigest(ctx, s.db, key)
 }
 
@@ -289,7 +321,12 @@ func (s *PostgresStore) ReserveDigest(ctx context.Context, businessID, ownerID i
 		if err != nil || !slices.Contains(owners, ownerID) {
 			return err
 		}
-		event, err := latestDigest(ctx, tx, key)
+		var event AuditEvent
+		if s.access {
+			event, err = latestAccessDigest(ctx, tx, key)
+		} else {
+			event, err = latestDigest(ctx, tx, key)
+		}
 		if err != nil {
 			return err
 		}
@@ -297,9 +334,70 @@ func (s *PostgresStore) ReserveDigest(ctx context.Context, businessID, ownerID i
 		if err != nil || !due {
 			return err
 		}
-		err = insertAudit(ctx, tx, AuditEvent{Tool: DigestAttempt, Allowed: true, Reason: key})
+		reason := key
+		if s.access {
+			_, _, day, _, err := parseDigestKey(key)
+			if err != nil {
+				return err
+			}
+			member, err := storedb.ParticipantID(ctx, tx, int(businessID), ownerID)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `insert into digest_deliveries(participant_id,day,state) values($1,$2::text::date,$3)
+     on conflict(participant_id,day) do update set state=excluded.state,retry_at=null`, member, day, DigestAttempt); err != nil {
+				return err
+			}
+			reason = fmt.Sprintf("participant:%d", member)
+		}
+		err = insertAudit(ctx, tx, AuditEvent{Tool: DigestAttempt, Allowed: true, Reason: reason})
 		reserved = err == nil
 		return err
 	})
 	return reserved && err == nil, err
+}
+func latestAccessDigest(ctx context.Context, q rowQueryer, key string) (AuditEvent, error) {
+	business, owner, day, _, err := parseDigestKey(key)
+	if err != nil {
+		return AuditEvent{}, err
+	}
+	var state string
+	var retry *int64
+	err = q.QueryRow(ctx, `select d.state,d.retry_at from digest_deliveries d
+  join business_participants p on p.id=d.participant_id
+  where p.business_id=$1 and p.tg_id=$2 and d.day=$3::text::date`, business, owner, day).Scan(&state, &retry)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AuditEvent{}, nil
+	}
+	if err != nil {
+		return AuditEvent{}, err
+	}
+	reason := key
+	if retry != nil {
+		reason = fmt.Sprintf("%s:%d", key, *retry)
+	}
+	return AuditEvent{Tool: state, Allowed: state == DigestSent || state == DigestAttempt, Reason: reason}, nil
+}
+func parseDigestKey(key string) (business, owner int64, day string, retry *int64, err error) {
+	parts := strings.Split(key, ":")
+	if len(parts) != 3 && len(parts) != 4 {
+		err = errors.New("invalid digest key")
+		return
+	}
+	if business, err = strconv.ParseInt(parts[0], 10, 64); err != nil {
+		return
+	}
+	if owner, err = strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return
+	}
+	day = parts[2]
+	if _, err = time.Parse(time.DateOnly, day); err != nil {
+		return
+	}
+	if len(parts) == 4 {
+		var at int64
+		at, err = strconv.ParseInt(parts[3], 10, 64)
+		retry = &at
+	}
+	return
 }

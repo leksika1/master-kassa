@@ -377,7 +377,6 @@ func refundNotices(tx Tx, order Order, operation RefundOp, receipt Fields) error
 	}
 	claimID := field[*int64](consent.Details, "claim_id")
 	client := order.ClientTelegramID
-	var clientText *string
 	if claimID != nil {
 		claim, err := tx.Approval(*claimID)
 		if err != nil {
@@ -385,18 +384,13 @@ func refundNotices(tx Tx, order Order, operation RefundOp, receipt Fields) error
 		}
 		if claim != nil {
 			client = claim.Actor
-			clientText = field[*string](claim.Details, "client_text")
 		}
 	}
 	recipients := append(slices.Clone(business.OwnerIDs), client)
 	for _, recipient := range recipients {
-		var message *string
-		if recipient == client {
-			message = clientText
-		}
 		suffix := fmt.Sprintf("%d:%s:%d", operation.ID, operation.Status, recipient)
 		if err := notify(tx, order.ID, recipient, "refund_status", suffix, fields(map[string]any{
-			"claim_id": claimID, "amount": operation.Amount.String(), "status": operation.Status, "message": message,
+			"claim_id": claimID, "amount": operation.Amount.String(), "status": operation.Status,
 		})); err != nil {
 			return err
 		}

@@ -3,6 +3,7 @@ package ownerqa
 import (
 	"context"
 	"errors"
+	"github.com/leksika1/master-kassa/go/internal/llm"
 	"maps"
 	"slices"
 	"strings"
@@ -73,6 +74,9 @@ func (s *Service) Answer(ctx context.Context, actorID int64, question string) (s
 	if question == "" || utf8.RuneCountInString(question) > 4000 {
 		return "", FlowError(invalidQuestion)
 	}
+	if err := llm.Admit(ctx); err != nil {
+		return "", err
+	}
 	at := s.clock.Now()
 	return ask(ctx, s.chat, question, at.In(moscow), ownerTools{s.analytics, s.provider, at})
 }
@@ -121,6 +125,12 @@ func (s *Service) handle(ctx context.Context, msg Message) (bool, error) {
 	var text string
 	var err error
 	switch msg.Command {
+	case "ask":
+		if msg.Text == nil {
+			text, err = s.Answer(ctx, msg.ActorID, "")
+		} else {
+			text, err = s.Answer(ctx, msg.ActorID, *msg.Text)
+		}
 	case "digest":
 		text, err = s.Digest(ctx, msg.ActorID)
 	case "unpaid":

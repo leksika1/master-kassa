@@ -71,7 +71,7 @@ func TestRefundPollerStatusAndLateReceipt(t *testing.T) {
 				for _, notice := range f.notices("refund_status") {
 					parts, _ := RenderNotification(notice)
 					if !strings.Contains(parts[0].Text, "Претензия №1. Возврат 5 175 ₽") ||
-						strings.Contains(parts[0].Text, "Предлагаем возврат") != (notice.Recipient == clientID && outcome == succeeded) {
+						strings.Contains(parts[0].Text, "Предлагаем возврат") {
 						t.Fatalf("wrong refund text: %+v", parts)
 					}
 				}

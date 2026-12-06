@@ -25,7 +25,7 @@ func (s *Service) estimate(items []ParsedItem) ([]Line, error) {
 		if !ok {
 			return nil, FlowError(fmt.Sprintf("Неизвестный код «%s».", item.Code))
 		}
-		if !validQuantity(item.Quantity) {
+		if !s.allowsQuantity(item.Code, item.Quantity) {
 			return nil, FlowError(fmt.Sprintf("Недопустимое количество для «%s».", item.Code))
 		}
 		amount := entry.Price.Mul(item.Quantity).Round(2)
@@ -42,6 +42,17 @@ func (s *Service) estimate(items []ParsedItem) ([]Line, error) {
 	return lines, nil
 }
 
+func (s *Service) allowsQuantity(code string, q decimal.Decimal) bool {
+	if !validQuantity(q) {
+		return false
+	}
+	if catalog, ok := s.catalog.(interface {
+		AllowsQuantity(string, decimal.Decimal) bool
+	}); ok {
+		return catalog.AllowsQuantity(code, q)
+	}
+	return true
+}
 func validQuantity(q decimal.Decimal) bool {
 	if !q.IsPositive() {
 		return false

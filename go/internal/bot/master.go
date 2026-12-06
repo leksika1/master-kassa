@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/leksika1/master-kassa/go/internal/domain"
+	"github.com/leksika1/master-kassa/go/internal/llm"
 	"github.com/leksika1/master-kassa/go/internal/services"
 	"github.com/shopspring/decimal"
 	"github.com/skip2/go-qrcode"
@@ -134,7 +135,7 @@ func (r *Runtime) masterAction(ctx context.Context, cb *Callback, verb string, i
 		if err := r.Orders.Begin(ctx, id, cb.From.ID); err != nil {
 			return err
 		}
-		return r.say(ctx, chat, "Работы начаты.", one("Работы готовы", "done", id, ""))
+		return r.say(ctx, chat, "Работы начаты.", keyboard([]Button{button("Работы готовы", "done", id, "")}, []Button{button("Предложить допработы", "x_new", id, "")}))
 	case "done":
 		if _, err := r.Billing.FinishWork(ctx, id, callbackAction(cb, "Работы готовы")); err != nil {
 			return err
@@ -167,9 +168,15 @@ func (r *Runtime) showDraft(ctx context.Context, chat int64, order int, draft se
 }
 
 func (r *Runtime) transcript(ctx context.Context, m *Message, state *dialog) error {
+	if err := llm.Admit(ctx); err != nil {
+		return err
+	}
 	transcript := m.Text
 	var at *time.Time
 	if m.Voice != nil {
+		if _, err := r.Orders.MasterOrder(ctx, state.order, m.From.ID); err != nil {
+			return err
+		}
 		started := time.Now().UTC()
 		at = &started
 		if m.Voice.Duration > 240 || m.Voice.FileSize > 19_000_000 {
@@ -188,6 +195,7 @@ func (r *Runtime) transcript(ctx context.Context, m *Message, state *dialog) err
 	if err != nil {
 		return err
 	}
+	delete(r.state, m.Chat.ID)
 	return r.showDraft(ctx, m.Chat.ID, state.order, draft)
 }
 func (r *Runtime) manual(ctx context.Context, m *Message, state *dialog) error {

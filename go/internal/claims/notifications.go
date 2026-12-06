@@ -135,9 +135,6 @@ func RenderNotification(notification Notification) ([]RenderedMessage, bool) {
 			status = "выполнен."
 		}
 		text = prefix + "Возврат " + formatMoney(amount) + " " + status + fiscalSuffix(data)
-		if message := field[string](data, "message"); message != "" && field[string](data, "status") == succeeded {
-			text += "\n" + message
-		}
 	case "refund_manual":
 		amount, _ := parseDecimal(field[string](data, "amount"))
 		text = fmt.Sprintf("%sПроверьте возврат %s вручную в ЮKassa. Код операции %s.",

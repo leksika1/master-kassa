@@ -20,86 +20,117 @@ type Client struct {
 	Base, Key, Model, Redact string
 }
 
+const (
+	requestTimeout  = 35 * time.Second
+	requestDeadline = 45 * time.Second
+	estimateTokens  = 4096
+	toolTokens      = 1536
+)
+
 func (c Client) Complete(ctx context.Context, system, request string, schema json.RawMessage) (string, error) {
+	return c.CompleteWithTokens(ctx, system, request, schema, estimateTokens)
+}
+func (c Client) CompleteWithTokens(ctx context.Context, system, request string, schema json.RawMessage, maxTokens int) (string, error) {
+	if err := Admit(ctx); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestDeadline)
+	defer cancel()
+	messages := []map[string]any{{"role": "system", "content": c.clean(system)}, {"role": "user", "content": c.cleanJSON(request)}}
+	payload := map[string]any{"model": c.clean(c.Model), "messages": messages, "max_tokens": maxTokens,
+		"response_format": map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "repair_estimate", "strict": true, "schema": schema}}}
+	reply, status, data, err := c.chat(ctx, payload)
+	if status == 400 {
+		var output struct {
+			Error struct{ Param, Message string }
+		}
+		_ = json.Unmarshal(data, &output)
+		if output.Error.Param == "response_format" || strings.Contains(strings.ToLower(output.Error.Message), "json_schema") {
+			messages[0]["content"] = c.clean(system) + "\nJSON schema: " + string(schema)
+			payload["response_format"] = map[string]string{"type": "json_object"}
+			reply, _, _, err = c.chat(ctx, payload)
+		}
+	}
+	if err != nil || reply.Content == nil || *reply.Content == "" {
+		return "", unavailable
+	}
+	return *reply.Content, nil
+}
+
+type toolReply struct {
+	Content *string           `json:"content"`
+	Calls   []json.RawMessage `json:"tool_calls"`
+}
+
+// ToolTurn keeps nested JSON arguments and observations intact when redacting content.
+func (c Client) ToolTurn(ctx context.Context, messages, tools any) (*string, []json.RawMessage, error) {
+	if err := Admit(ctx); err != nil {
+		return nil, nil, err
+	}
+	data, err := json.Marshal(messages)
+	if err != nil {
+		return nil, nil, err
+	}
+	var transcript []map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err = decoder.Decode(&transcript); err != nil {
+		return nil, nil, err
+	}
+	for _, msg := range transcript {
+		if content, ok := msg["content"].(string); ok {
+			if msg["role"] == "tool" {
+				msg["content"] = c.cleanJSON(content)
+			} else {
+				msg["content"] = c.clean(content)
+			}
+		}
+		calls, _ := msg["tool_calls"].([]any)
+		for _, value := range calls {
+			call, _ := value.(map[string]any)
+			function, _ := call["function"].(map[string]any)
+			if arguments, ok := function["arguments"].(string); ok {
+				function["arguments"] = c.cleanJSON(arguments)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestDeadline)
+	defer cancel()
+	reply, _, _, err := c.chat(ctx, map[string]any{"model": c.clean(c.Model), "messages": transcript,
+		"tools": tools, "tool_choice": "auto", "max_tokens": toolTokens})
+	return reply.Content, reply.Calls, err
+}
+func (c Client) chat(ctx context.Context, payload map[string]any) (toolReply, int, []byte, error) {
 	if c.Base == "" {
 		c.Base = DefaultBase
 	}
-	clean := func(s string) string {
-		if c.Redact == "" {
-			return s
-		}
-		return strings.ReplaceAll(s, c.Redact, "[redacted]")
-	}
-	// Clean the transcript and catalog before JSON escapes can obscure the token.
-	if c.Redact != "" {
-		var value struct {
-			Transcript string         `json:"transcript"`
-			Catalog    []catalogEntry `json:"catalog"`
-		}
-		if json.Unmarshal([]byte(request), &value) == nil {
-			value.Transcript = clean(value.Transcript)
-			for i := range value.Catalog {
-				item := &value.Catalog[i]
-				item.Code, item.Name, item.Unit = clean(item.Code), clean(item.Name), clean(item.Unit)
-				for j := range item.Synonyms {
-					item.Synonyms[j] = clean(item.Synonyms[j])
-				}
-			}
-			data, _ := json.Marshal(value)
-			request = string(data)
-		}
-	}
-	messages := []map[string]string{{"role": "system", "content": clean(system)}, {"role": "user", "content": clean(request)}}
-	payload := map[string]any{"model": clean(c.Model), "messages": messages, "response_format": map[string]any{
-		"type": "json_schema", "json_schema": map[string]any{"name": "repair_estimate", "strict": true, "schema": schema},
-	}}
-	text, fallback := c.complete(ctx, payload)
-	if fallback {
-		messages[0]["content"] += "\nJSON schema: " + clean(string(schema))
-		payload["response_format"] = map[string]string{"type": "json_object"}
-		text, _ = c.complete(ctx, payload)
-	}
-	if text == "" {
-		return "", unavailable
-	}
-	return text, nil
-}
-
-func (c Client) complete(ctx context.Context, payload map[string]any) (string, bool) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", false
+		return toolReply{}, 0, nil, err
 	}
 	for attempt := range 2 {
-		status, data, err := c.request(ctx, body)
+		request, cancel := context.WithTimeout(ctx, requestTimeout)
+		status, data, err := c.request(request, body)
+		cancel()
 		if err == nil && status >= 200 && status < 300 {
-			var output struct {
-				Choices []struct{ Message struct{ Content string } }
-			}
+			var output struct{ Choices []struct{ Message toolReply } }
 			if json.Unmarshal(data, &output) == nil && len(output.Choices) > 0 {
-				return output.Choices[0].Message.Content, false
+				return output.Choices[0].Message, status, nil, nil
 			}
-			return "", false
-		}
-		if status == 400 {
-			var output struct {
-				Error struct{ Param, Message string }
-			}
-			_ = json.Unmarshal(data, &output)
-			return "", output.Error.Param == "response_format" || strings.Contains(strings.ToLower(output.Error.Message), "json_schema")
+			return toolReply{}, status, nil, unavailable
 		}
 		if attempt != 0 || ctx.Err() != nil || err == nil && status != 408 && status != 409 && status != 429 && status < 500 {
-			return "", false
+			return toolReply{}, status, data, unavailable
 		}
 		timer := time.NewTimer(500 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return "", false
+			return toolReply{}, status, nil, unavailable
 		case <-timer.C:
 		}
 	}
-	return "", false
+	return toolReply{}, 0, nil, unavailable
 }
 
 func (c Client) request(ctx context.Context, data []byte) (int, []byte, error) {

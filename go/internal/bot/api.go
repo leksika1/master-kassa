@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/leksika1/master-kassa/go/internal/services"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 )
 
 var errTelegram = errors.New("Telegram request failed")
+var errRejected = errors.New("Telegram rejected request")
 
 type RetryAfter time.Duration
 
@@ -78,6 +80,9 @@ func (a *API) request(ctx context.Context, method, contentType string, body io.R
 	if resp.StatusCode == 429 && envelope.Parameters.Retry > 0 {
 		return RetryAfter(time.Duration(envelope.Parameters.Retry) * time.Second)
 	}
+	if !envelope.OK && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 {
+		return errRejected
+	}
 	if !envelope.OK || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return errTelegram
 	}
@@ -113,6 +118,9 @@ func (a *API) Send(ctx context.Context, chat int64, text string, markup any) (Me
 	}
 	var sent Message
 	err := a.call(ctx, "sendMessage", request, &sent)
+	if err == nil && sent.ID <= 0 {
+		err = errTelegram
+	}
 	return sent, err
 }
 func (a *API) answer(ctx context.Context, callback string) error {
@@ -138,7 +146,15 @@ func (a *API) photo(ctx context.Context, chat int64, caption string, markup Keyb
 	}
 	return a.request(ctx, "sendPhoto", form.FormDataContentType(), &body, nil)
 }
-func (a *API) download(ctx context.Context, fileID string) ([]byte, error) {
+func (a *API) download(ctx context.Context, fileID string) (audio []byte, failure error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	defer func() {
+		if failure != nil {
+			failure = services.FlowError("Не удалось скачать запись. Повторите попытку или пришлите текст.")
+		}
+	}()
+
 	var result struct {
 		Path string `json:"file_path"`
 	}

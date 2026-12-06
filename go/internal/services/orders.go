@@ -354,10 +354,7 @@ func (s *Orders) Close(ctx context.Context, id int, actor int64) error {
 		if order.Status != domain.Paid {
 			return FlowError("Заказ можно закрыть после оплаты.")
 		}
-		var unpaid bool
-		err = q.QueryRow(ctx, `select exists(select 1 from estimate_lines l
-   where l.work_order_id=$1 and l.kind='extra' and l.status in ('approved','done') and not exists(
-    select 1 from payment_ops p where p.work_order_id=$1 and p.purpose='extra' and p.status='succeeded' and p.master_approval_id=l.approval_id))`, id).Scan(&unpaid)
+		unpaid, err := hasUnpaidExtra(ctx, q, id)
 		if err != nil {
 			return err
 		}
@@ -370,6 +367,13 @@ func (s *Orders) Close(ctx context.Context, id int, actor int64) error {
 		_, err = q.Exec(ctx, "update approvals set valid_until=now() where work_order_id=$1 and (valid_until is null or valid_until>now())", id)
 		return err
 	})
+}
+func hasUnpaidExtra(ctx context.Context, q db.Queryer, id int) (bool, error) {
+	var unpaid bool
+	err := q.QueryRow(ctx, `select exists(select 1 from estimate_lines l
+  where l.work_order_id=$1 and l.kind='extra' and l.status in ('approved','done') and not exists(
+  select 1 from payment_ops p where p.work_order_id=$1 and p.purpose='extra' and p.status='succeeded' and p.master_approval_id=l.approval_id))`, id).Scan(&unpaid)
+	return unpaid, err
 }
 func (s *Orders) MasterOrders(ctx context.Context, actor int64) ([]db.Order, error) {
 	rows, err := s.DB.Query(ctx, "select "+db.OrderColumns+" from work_orders where business_id=$1 and master_tg_id=$2 and status<>'closed' order by id desc limit 30", s.BusinessID, actor)

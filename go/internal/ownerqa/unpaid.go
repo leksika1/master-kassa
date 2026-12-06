@@ -157,7 +157,8 @@ func (a analytics) unpaid(ctx context.Context, olderThanDays int, at time.Time) 
 	return report{
 		data: map[string]any{"count": len(orders), "older_than_days": olderThanDays, "total_rub": rubles(total),
 			"orders": firstDetails(selected)},
-		text:    text,
-		metrics: map[string]string{"total_debt": summary, "debtors_and_link_statuses": text},
+		text:        text,
+		metrics:     map[string]string{"total_debt": summary, "debtors_and_link_statuses": text},
+		metricOrder: []string{"total_debt", "debtors_and_link_statuses"},
 	}, nil
 }
