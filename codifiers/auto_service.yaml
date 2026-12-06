@@ -32,7 +32,7 @@ items:
     unit: "л"
     min_quantity: 0.1
     max_quantity: 15
-    price: "1150.00"
+    price: "800.00"
     vat_code: 1
     payment_subject: commodity
     category: parts
@@ -78,11 +78,11 @@ items:
     category: parts
   - code: PAD_FRONT
     name: "Комплект тормозных колодок передней оси"
-    synonyms: ["колодки перед", "передние колодки"]
+    synonyms: ["колодки перед", "передние колодки", "колодосы", "колодосы передние", "передние тормоза"]
     unit: "комплект"
     min_quantity: 1
     max_quantity: 2
-    price: "4600.00"
+    price: "3400.00"
     vat_code: 1
     payment_subject: commodity
     category: parts
@@ -118,7 +118,7 @@ items:
     category: labor
   - code: DISC_FRONT
     name: "Тормозной диск передний"
-    synonyms: ["передний тормозной диск", "тормозные диски перед"]
+    synonyms: ["передний тормозной диск", "тормозные диски перед", "передние диски"]
     unit: "шт"
     min_quantity: 1
     max_quantity: 8
@@ -198,11 +198,11 @@ items:
     category: labor
   - code: LABOR_HOUR
     name: "Слесарные работы, нормо-час"
-    synonyms: ["нормо-час", "нормчас", "час слесарных работ"]
+    synonyms: ["нормо-час", "нормчас", "час слесарных работ", "работа"]
     unit: "н/ч"
-    min_quantity: 0.25
+    min_quantity: 1
     max_quantity: 24
-    price: "2400.00"
+    price: "2000.00"
     vat_code: 1
     payment_subject: service
     category: labor
@@ -306,6 +306,142 @@ items:
     vat_code: 1
     payment_subject: service
     category: labor
+  - code: DIAG_SUSPENSION
+    name: "Диагностика ходовой части"
+    synonyms: ["проверить ходовую", "проверка подвески", "диагностика подвески"]
+    unit: "услуга"
+    min_quantity: 1
+    max_quantity: 1
+    price: "1750.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+  - code: DISC_REAR
+    name: "Тормозной диск задний"
+    synonyms: ["диск задний", "задние диски", "диски задние"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 2
+    price: "3400.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: SHOCK_WORK
+    name: "Замена амортизатора"
+    synonyms: ["поменять амортизатор", "замена аморта", "аморты", "амортизаторы"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 4
+    price: "3000.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+    note: "Цена работы за один амортизатор"
+  - code: BALL_JOINT_WORK
+    name: "Замена шаровой опоры"
+    synonyms: ["поменять шаровую", "замена шаровой", "перепрессовать шаровую", "шаровые"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 4
+    price: "2300.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+    note: "Запчасть отдельно"
+  - code: TIE_ROD_WORK
+    name: "Замена рулевой тяги"
+    synonyms: ["поменять рулевую тягу", "замена тяги руля", "рулевые тяги"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 2
+    price: "2200.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+    note: "Развал-схождение отдельно"
+  - code: TYRE_FITTING
+    name: "Шиномонтаж колеса R15–R16"
+    synonyms: ["шиномонтаж", "переобуть колесо", "перебортировать колесо"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 4
+    price: "850.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+    note: "Снятие, монтаж, балансировка одного колеса"
+  - code: BATTERY
+    name: "Аккумулятор 60 А·ч"
+    synonyms: ["аккумулятор", "акб", "батарея на шестьдесят ампер-часов"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 2
+    price: "7400.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: OIL_5W40
+    name: "Масло моторное 5W-40"
+    synonyms: ["масло пять вэ сорок", "пять вэ сорок", "масло 5w40"]
+    unit: "л"
+    min_quantity: 0.1
+    max_quantity: 15
+    price: "850.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: OIL_5W30_BOTTLE
+    name: "Масло моторное 5W-30, бутылка 1 л"
+    synonyms: ["литровая бутылка масла", "литрушка масла", "масло в бутылке пять вэ тридцать"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 15
+    price: "990.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: OIL_5W30_CAN
+    name: "Масло моторное 5W-30, канистра 4 л"
+    synonyms: ["канистра масла", "масло в канистре пять вэ тридцать", "четырёхлитровая канистра масла"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 4
+    price: "3400.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: BRAKE_FLUID_DOT4
+    name: "Тормозная жидкость DOT 4"
+    synonyms: ["тормозная жидкость", "дот четыре", "тормозуха дот четыре"]
+    unit: "л"
+    min_quantity: 0.1
+    max_quantity: 5
+    price: "950.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: parts
+  - code: ARM_FRONT_LEFT_WORK
+    name: "Замена рычага передней подвески, левый"
+    synonyms: ["рычаг левый", "левый рычаг", "передний левый рычаг", "замена левого рычага"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 1
+    price: "4900.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+    note: "Цена работы, рычаг отдельно"
+  - code: ARM_FRONT_RIGHT_WORK
+    name: "Замена рычага передней подвески, правый"
+    synonyms: ["рычаг правый", "правый рычаг", "передний правый рычаг", "замена правого рычага"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 1
+    price: "4900.00"
+    vat_code: 1
+    payment_subject: service
+    category: labor
+    note: "Цена работы, рычаг отдельно"
 warranty:
   diagnostic:
     days: 14

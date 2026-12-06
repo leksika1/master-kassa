@@ -203,7 +203,7 @@ async def test_one_final_charge_across_checkout_modes_and_canceled_payment_retri
     _, winner = await shop.payments(order_id, Purpose.FINAL)
     assert_payment(shop.provider, winner)
     assert winner.master_approval_id == canceled.master_approval_id
-    assert winner.amount == Decimal("14943.75")
+    assert winner.amount == Decimal("13100.00")
     async with shop.sessions() as session:
         assert (await session.get(WorkOrder, order_id)).status == OrderStatus.PAID
         notices = list(await session.scalars(select(Notification.kind).where(

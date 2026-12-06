@@ -16,6 +16,7 @@ def normalize(text: str) -> str:
 ShortText = Annotated[str, Field(min_length=1, max_length=128)]
 Limit = Annotated[Decimal, Field(ge=0, max_digits=14, decimal_places=2)]
 QUANTITY = TypeAdapter(Quantity)
+FRACTIONAL_UNITS = {"л", "кг", "м²", "п.м."}
 
 
 class ConfigModel(BaseModel):
@@ -35,6 +36,10 @@ class Item(ConfigModel):
     name: ShortText
     synonyms: list[ShortText] = Field(min_length=1)
     unit: str = Field(min_length=1, max_length=16)
+    fractional: bool = Field(
+        default_factory=lambda fields: fields["unit"].casefold() in FRACTIONAL_UNITS,
+        strict=True,
+    )
     min_quantity: Quantity = Decimal("0.001")
     max_quantity: Quantity = Decimal("10000")
     price: Price
@@ -42,6 +47,7 @@ class Item(ConfigModel):
     payment_subject: Literal["service", "commodity"]
     category: ShortText
     diagnostics: bool = False
+    note: str | None = None
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "Item":
@@ -54,14 +60,16 @@ class Item(ConfigModel):
     def checked_quantity(self, value: object) -> Decimal:
         try:
             quantity = QUANTITY.validate_python(value)
-            if self.min_quantity <= quantity <= self.max_quantity:
-                return quantity
         except ValueError:
-            pass
-        raise ValueError(
-            f"Недопустимое количество для «{self.code}». "
-            f"Введите от {self.min_quantity} до {self.max_quantity} {self.unit}."
-        )
+            quantity = None
+        if quantity is None or not self.min_quantity <= quantity <= self.max_quantity:
+            raise ValueError(
+                f"Недопустимое количество для «{self.code}». "
+                f"Введите от {self.min_quantity} до {self.max_quantity} {self.unit}."
+            )
+        if not self.fractional and quantity != quantity.to_integral_value():
+            raise ValueError(f"Для «{self.code}» введите целое количество.")
+        return quantity
 
 
 class Warranty(ConfigModel):

@@ -21,7 +21,7 @@
 | `POSTGRES_PASSWORD` | Пароль Postgres, обязателен в Dokploy. | Да |
 | `DATABASE_HOST` | Хост БД; Compose задаёт `postgres`, вручную не нужен. | Нет |
 | `DATABASE_URL` | Полная строка подключения для внешней БД. Для встроенной БД оставьте пустой. | Да |
-| `CODIFIER_PATH` | `codifiers/auto_service.yaml` (по умолчанию) или `codifiers/appliance_repair.yaml`. | Нет |
+| `CODIFIER_PATH` | Путь к прайсу. В комплекте `codifiers/auto_service.yaml` (по умолчанию), `codifiers/renovation.yaml` и `codifiers/appliance_repair.yaml`. | Нет |
 | `BUSINESS_KEY` | Стабильный уникальный ключ сервиса; задайте перед первым запуском. | Нет |
 | `OWNER_TG_IDS` | Telegram ID владельцев через запятую. При `MCP_MODE=real` нужен хотя бы один владелец. | Нет |
 | `MASTER_TG_IDS` | Telegram ID мастеров через запятую; обязателен хотя бы один. | Нет |

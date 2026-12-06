@@ -168,7 +168,7 @@ async def test_owner_approval_is_durable_and_duplicate_click_is_idempotent(setup
     assert refund["receipt"]["items"] == [setup.payment.receipt["items"][0]]
     assert refund["receipt"]["items"][0]["quantity"] == 1
     assert "4,5 л" in refund["receipt"]["items"][0]["description"]
-    assert refund["amount"]["value"] == "5175.00"
+    assert refund["amount"]["value"] == "3600.00"
     assert 0 < len(refund["description"]) <= 250
     check_receipt(refund["receipt"], Decimal(refund["amount"]["value"]))
 
@@ -250,7 +250,7 @@ async def test_prior_refunds_full_denied_and_valid_partial_equals_remaining(setu
     await setup.guard.reconcile_external_refund(setup.orders.business_id, payment.id, "previous", [1], action(OWNER, 20))
     await setup.claims.change(claim, 1, action(OWNER, 21), [0])
     result = await setup.claims.approve(claim, 2, action(OWNER, 22))
-    assert result["amount"]["value"] == "5175.00"
+    assert result["amount"]["value"] == "3600.00"
 
 
 async def test_local_pending_reservation_counts_even_before_provider_lists_it(setup):

@@ -1,0 +1,263 @@
+business:
+  name: "Ремонт квартир"
+  niche: "Ремонт квартир"
+  tax_system_code: 2
+  default_limit: "3000.00"
+  owner_refund_threshold: "5000.00"
+items:
+  - code: R001
+    name: "Выезд мастера и первичная диагностика"
+    synonyms: ["выезд с замером", "осмотреть квартиру", "замер квартиры"]
+    unit: "шт"
+    min_quantity: 1
+    max_quantity: 1
+    price: "1800.00"
+    vat_code: 1
+    payment_subject: service
+    category: diagnostic
+    diagnostics: true
+  - code: R002
+    name: "Демонтаж настенной или напольной плитки"
+    synonyms: ["сбить плитку", "снять старую плитку", "демонтаж кафеля"]
+    unit: "м²"
+    price: "330.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R003
+    name: "Демонтаж обоев"
+    synonyms: ["содрать обои", "снять обои", "снять старые обои"]
+    unit: "м²"
+    price: "150.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R004
+    name: "Демонтаж стяжки до 50 мм"
+    synonyms: ["снять стяжку", "разбить старую стяжку", "отбить стяжку"]
+    unit: "м²"
+    price: "460.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R005
+    name: "Устройство цементно-песчаной стяжки"
+    synonyms: ["стяжка", "сделать стяжку", "залить стяжку"]
+    unit: "м²"
+    price: "1050.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R006
+    name: "Грунтование стен"
+    synonyms: ["грунтовка стен", "загрунтовать стены", "прогрунтовать стены"]
+    unit: "м²"
+    price: "120.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R007
+    name: "Штукатурка стен по маякам"
+    synonyms: ["штукатурка", "поштукатурить стены", "выровнять стены по маякам"]
+    unit: "м²"
+    price: "880.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R008
+    name: "Шпаклёвка стен под покраску"
+    synonyms: ["шпаклёвка", "шпаклевать стены", "зашпаклевать стены"]
+    unit: "м²"
+    price: "540.00"
+    vat_code: 1
+    payment_subject: service
+    category: finishing
+  - code: R009
+    name: "Окраска стен в два слоя"
+    synonyms: ["покраска", "покрасить стены", "краска по стенам"]
+    unit: "м²"
+    price: "550.00"
+    vat_code: 1
+    payment_subject: service
+    category: finishing
+  - code: R010
+    name: "Укладка керамической плитки по прямой"
+    synonyms: ["плитку", "положить плитку", "укладка плитки", "облицовка кафелем"]
+    unit: "м²"
+    price: "2600.00"
+    vat_code: 1
+    payment_subject: service
+    category: finishing
+    note: "Без материалов и сложной подрезки"
+  - code: R011
+    name: "Укладка ламината"
+    synonyms: ["ламинат", "постелить ламинат", "положить ламинат"]
+    unit: "м²"
+    price: "620.00"
+    vat_code: 1
+    payment_subject: service
+    category: finishing
+  - code: R012
+    name: "Монтаж напольного плинтуса"
+    synonyms: ["плинтус поставить", "поставить плинтусы", "плинтус по полу"]
+    unit: "п.м."
+    price: "370.00"
+    vat_code: 1
+    payment_subject: service
+    category: finishing
+  - code: R013
+    name: "Оклейка стен обоями"
+    synonyms: ["поклеить обои", "обои наклеить", "поклейка обоев"]
+    unit: "м²"
+    price: "480.00"
+    vat_code: 1
+    payment_subject: service
+    category: finishing
+  - code: R014
+    name: "Устройство электроточки"
+    synonyms: ["электроточка", "вывести точку", "подготовить электроточку"]
+    unit: "шт"
+    price: "1050.00"
+    vat_code: 1
+    payment_subject: service
+    category: electrical
+    note: "Без установки механизма розетки"
+  - code: R015
+    name: "Установка розетки в готовый подрозетник"
+    synonyms: ["розетка", "розетки", "поставить розетку", "монтаж розетки"]
+    unit: "шт"
+    price: "650.00"
+    vat_code: 1
+    payment_subject: service
+    category: electrical
+  - code: R016
+    name: "Установка выключателя"
+    synonyms: ["выключатель поставить", "замена выключателя", "монтаж выключателя"]
+    unit: "шт"
+    price: "700.00"
+    vat_code: 1
+    payment_subject: service
+    category: electrical
+  - code: R017
+    name: "Прокладка кабеля в гофре"
+    synonyms: ["кинуть кабель в гофре", "протянуть провод", "провод в гофру"]
+    unit: "п.м."
+    price: "210.00"
+    vat_code: 1
+    payment_subject: service
+    category: electrical
+    note: "Кабель и гофра отдельно"
+  - code: R018
+    name: "Штробление стены под проводку"
+    synonyms: ["прорезать штробу", "штроба под провод", "пройти штроборезом"]
+    unit: "п.м."
+    price: "410.00"
+    vat_code: 1
+    payment_subject: service
+    category: electrical
+  - code: R019
+    name: "Установка напольного унитаза"
+    synonyms: ["унитаз", "поставить унитаз", "монтаж унитаза"]
+    unit: "шт"
+    price: "3500.00"
+    vat_code: 1
+    payment_subject: service
+    category: plumbing
+  - code: R020
+    name: "Установка смесителя"
+    synonyms: ["смеситель", "поменять смеситель", "поставить кран"]
+    unit: "шт"
+    price: "1900.00"
+    vat_code: 1
+    payment_subject: service
+    category: plumbing
+  - code: R021
+    name: "Прокладка трубы водоснабжения"
+    synonyms: ["проложить водопровод", "развести трубу", "трубу провести"]
+    unit: "п.м."
+    price: "740.00"
+    vat_code: 1
+    payment_subject: service
+    category: plumbing
+    note: "Без фитингов и трубы"
+  - code: R022
+    name: "Гидроизоляция пола в санузле"
+    synonyms: ["гидроизоляция пола", "гидра в санузле", "промазать пол гидроизоляцией"]
+    unit: "м²"
+    price: "850.00"
+    vat_code: 1
+    payment_subject: service
+    category: prep
+  - code: R023
+    name: "Вывоз строительного мусора контейнером 8 м³"
+    synonyms: ["вывоз мусора", "контейнер под мусор", "вывезти строймусор"]
+    unit: "рейс"
+    price: "9500.00"
+    vat_code: 1
+    payment_subject: service
+    category: logistics
+    note: "Без выноса и погрузки из квартиры"
+  - code: R024
+    name: "Плиточный клей, мешок 25 кг"
+    synonyms: ["мешок клея", "клей для плитки", "плиточный клей"]
+    unit: "шт"
+    price: "750.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: materials
+  - code: R025
+    name: "Гипсовая штукатурка, мешок 30 кг"
+    synonyms: ["мешок штукатурки", "гипсовая смесь", "штукатурка мешком"]
+    unit: "шт"
+    price: "630.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: materials
+  - code: R026
+    name: "Ламинат 32 класса"
+    synonyms: ["ламинат тридцать второго класса", "ламинат как материал", "ламинат тридцать два"]
+    unit: "м²"
+    price: "1090.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: materials
+  - code: R027
+    name: "Механизм розетки 16 А с заземлением"
+    synonyms: ["механизм розетки", "розетка с землёй", "розетка шестнадцать ампер"]
+    unit: "шт"
+    price: "450.00"
+    vat_code: 1
+    payment_subject: commodity
+    category: materials
+warranty:
+  diagnostic:
+    days: 14
+    conditions: "Подтверждена ошибка в замере или первичной оценке того же участка квартиры."
+    refund_calculation: whole_item
+  prep:
+    days: 180
+    conditions: "При осмотре выявлен дефект подготовительных работ на согласованном участке."
+    refund_calculation: whole_item
+  finishing:
+    days: 365
+    conditions: "При осмотре выявлен дефект выполненной отделки при соблюдении условий эксплуатации."
+    refund_calculation: whole_item
+  electrical:
+    days: 365
+    conditions: "Подтверждён дефект монтажа в установленной или подключённой мастером точке."
+    refund_calculation: whole_item
+  plumbing:
+    days: 365
+    conditions: "Подтверждена протечка или неисправность в выполненном мастером соединении."
+    refund_calculation: whole_item
+  logistics:
+    days: 14
+    conditions: "Подтверждено, что согласованный вывоз строительного мусора выполнен лишь частично или сорван."
+    refund_calculation: whole_item
+  materials:
+    days: 90
+    conditions: "Подтверждён дефект поставленного материала при соблюдении правил хранения и применения."
+    refund_calculation: whole_item
+messages:
+  welcome: "Заказ на ремонт открыт."
+  object_prompt: "Кратко опишите помещение и что нужно сделать."
