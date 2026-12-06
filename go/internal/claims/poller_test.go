@@ -15,6 +15,51 @@ type tickRouter map[string]func(context.Context) error
 
 func (r tickRouter) OnTick(name string, handler func(context.Context) error) { r[name] = handler }
 
+func TestCanceledRefundNeedsNewApprovalIncludingLegacyCancellation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			f := setup(t)
+			f.rules.send = func(c RefundCommand, op RefundOp) (Fields, error) {
+				return providerRefund(fmt.Sprintf("refund-%d", op.ID), f.payment.PaymentID, canceled, c.Amount), nil
+			}
+			id := f.submit(t, 20)
+			if _, err := f.Approve(t.Context(), id, 1, ownerAction(21), false, nil); err != nil {
+				t.Fatal(err)
+			}
+			op := f.db.refunds[1]
+			if legacy {
+				op.ReceiptStatus = noRefundReceipt
+				f.db.refunds[1] = op
+			}
+			reads := 0
+			f.provider.refund = func(_ int64, id string) (Fields, error) {
+				reads++
+				return providerRefund(id, f.payment.PaymentID, canceled, op.Amount), nil
+			}
+			for range 2 {
+				if err := f.PollRefunds(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if (legacy && reads != 0) || (!legacy && reads != 1) {
+				t.Fatalf("unexpected provider reads: %d", reads)
+			}
+			claim := f.db.approvals[id]
+			if field[int](claim.Details, "version") != 2 || field[string](claim.Details, "state") != proposed ||
+				f.db.approvals[op.ApprovalID].ValidUntil == nil || !field[bool](f.db.refunds[1].Result, "claim_cancellation_handled") ||
+				len(f.notices("claim_proposal")) != 2 {
+				t.Fatalf("cancellation did not reopen exactly once: %+v, %+v", claim, f.db.refunds[1])
+			}
+			if _, err := f.Approve(t.Context(), id, 1, ownerAction(22), false, nil); err == nil || f.rules.sends.Load() != 1 {
+				t.Fatalf("old approval was accepted: %v", err)
+			}
+			if _, err := f.Approve(t.Context(), id, 2, ownerAction(23), false, nil); err != nil || f.rules.sends.Load() != 2 {
+				t.Fatalf("fresh approval did not send one refund: %v", err)
+			}
+		})
+	}
+}
+
 func TestRefundPollerStatusAndLateReceipt(t *testing.T) {
 	for _, outcome := range []string{succeeded, canceled} {
 		for _, receiptOutcome := range []string{succeeded, canceled} {

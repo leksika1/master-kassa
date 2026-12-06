@@ -47,6 +47,19 @@ func (s *Service) PollRefunds(ctx context.Context) error {
 }
 
 func (s *Service) pollRefund(ctx context.Context, observed RefundOp) error {
+	if observed.Status == canceled && observed.ReceiptStatus == noRefundReceipt {
+		return s.store.Transaction(ctx, func(tx Tx) error {
+			order, err := mustRow(tx.Order(observed.OrderID, true))
+			if err != nil {
+				return err
+			}
+			operation, err := mustRow(tx.Refund(observed.ID))
+			if err != nil || operation.Status != canceled || operation.ReceiptStatus != noRefundReceipt {
+				return err
+			}
+			return s.refundNotices(tx, *order, operation, nil)
+		})
+	}
 	if observed.Status == unknown || observed.Status == reserved {
 		recovered, err := s.reconcileRefund(ctx, observed)
 		if err != nil || recovered == nil {
@@ -109,7 +122,7 @@ func (s *Service) applyRefund(ctx context.Context, observed RefundOp, result, re
 		if err := tx.SaveRefund(*operation); err != nil || status == pending {
 			return err
 		}
-		return refundNotices(tx, *order, *operation, finalized)
+		return s.refundNotices(tx, *order, operation, finalized)
 	})
 }
 
@@ -371,7 +384,10 @@ func providerCheckoutURL(row Fields) string {
 	return ""
 }
 
-func refundNotices(tx Tx, order Order, operation RefundOp, receipt Fields) error {
+func (s *Service) refundNotices(tx Tx, order Order, operation *RefundOp, receipt Fields) error {
+	if operation.Status == canceled && field[bool](operation.Result, "claim_cancellation_handled") {
+		return nil
+	}
 	consent, err := mustRow(tx.Approval(operation.ApprovalID))
 	if err != nil {
 		return err
@@ -382,8 +398,9 @@ func refundNotices(tx Tx, order Order, operation RefundOp, receipt Fields) error
 	}
 	claimID := field[*int64](consent.Details, "claim_id")
 	client := order.ClientTelegramID
+	var claim *Approval
 	if claimID != nil {
-		claim, err := tx.Approval(*claimID)
+		claim, err = tx.Approval(*claimID)
 		if err != nil {
 			return err
 		}
@@ -408,5 +425,41 @@ func refundNotices(tx Tx, order Order, operation RefundOp, receipt Fields) error
 			}
 		}
 	}
+	if operation.Status == canceled {
+		if err := s.reopenCanceledRefund(tx, order, *business, claim, consent); err != nil {
+			return err
+		}
+		operation.Result = withFields(operation.Result, map[string]any{"claim_cancellation_handled": true})
+		return tx.SaveRefund(*operation)
+	}
 	return nil
+}
+
+func (s *Service) reopenCanceledRefund(tx Tx, order Order, business Business, claim, consent *Approval) error {
+	if claim == nil || claim.Type != claimType || claim.OrderID != order.ID ||
+		field[string](claim.Details, "state") != approved || !isRefund(field[string](claim.Details, "decision")) {
+		return nil
+	}
+	version := field[int](claim.Details, "version")
+	if version != field[int](consent.Details, "version") {
+		return nil
+	}
+	at := s.clock.Now().UTC()
+	if consent.ValidUntil == nil || consent.ValidUntil.After(at) {
+		consent.ValidUntil = &at
+		if err := tx.SaveApproval(*consent); err != nil {
+			return err
+		}
+	}
+	claim.Details = withFields(claim.Details, map[string]any{
+		"state": proposed, "version": version + 1,
+		"owner_text": "ЮKassa отменила возврат. Проверьте предложение и подтвердите его снова.",
+	})
+	if err := tx.SaveApproval(*claim); err != nil {
+		return err
+	}
+	if err := audit(tx, order.ID, "claim_reopen", true, "provider_refund_canceled"); err != nil {
+		return err
+	}
+	return ownerCards(tx, order, business, *claim)
 }

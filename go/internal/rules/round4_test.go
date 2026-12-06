@@ -28,6 +28,62 @@ func (send digestMessenger) SendMessage(ctx context.Context, id int64, text stri
 	return send(ctx, id, text)
 }
 
+func TestCheckoutRestoresSavedLinkAndConfirmedCancellation(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	orderID := f.charge.OrderID
+	_, view, err := f.billing.ClientCheckoutView(ctx, orderID, client)
+	checked(t, err)
+	if view.Kind != "diagnostics_offer" || view.Data["welcome"] != false {
+		t.Fatalf("unexpected diagnostics offer: %+v", view)
+	}
+	result, err := f.guard.CreatePayment(ctx, f.charge)
+	checked(t, err)
+	_, view, err = f.billing.ClientCheckoutView(ctx, orderID, client)
+	checked(t, err)
+	if view.Kind != "checkout" || view.Data["url"] != mcp.CheckoutURL(result) || f.fake.Calls("create_payment") != 1 {
+		t.Fatalf("checkout was not restored from the saved operation: %+v", view)
+	}
+	if _, _, err := f.billing.ClientCheckoutView(ctx, orderID, owner); err == nil {
+		t.Fatal("checkout disclosed to an unbound Telegram user")
+	}
+	_, err = f.store.Exec(ctx, "update payment_ops set status='canceled' where work_order_id=$1", orderID)
+	checked(t, err)
+	_, view, err = f.billing.ClientCheckoutView(ctx, orderID, client)
+	checked(t, err)
+	if view.Kind != "payment_failed_client" || view.Data["purpose"] != domain.Diagnostics || view.Data["operation_id"] == nil {
+		t.Fatalf("canceled operation did not expose its retry control: %+v", view)
+	}
+}
+
+func TestDiagnosticsNoticesCommitBeforeReceiptRead(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	result, err := f.guard.CreatePayment(ctx, f.charge)
+	checked(t, err)
+	_, err = f.fake.Pay(mcp.Text(result, "id"), true)
+	checked(t, err)
+	receiptReads := 0
+	f.poller.Guard = rules.New(f.store, transportFunc(func(ctx context.Context, tool string, args mcp.Object) (mcp.Object, error) {
+		if tool == "get_receipts" {
+			receiptReads++
+			order, err := f.orders.MasterOrder(ctx, f.charge.OrderID, master)
+			checked(t, err)
+			var notices int
+			checked(t, f.store.QueryRow(ctx, `select count(*) from notifications where work_order_id=$1 and
+				((kind='diagnostics_paid_master' and recipient=$2) or (kind='diagnostics_paid_client' and recipient=$3))`, order.ID, master, client).Scan(&notices))
+			if order.Status != domain.DiagnosticsPaid || notices != 2 {
+				t.Fatalf("checkout is not reconciled before the receipt lookup: %s, %d notices", order.Status, notices)
+			}
+		}
+		return f.fake.Request(ctx, tool, args)
+	}), "https://t.me/", nil)
+	f.poller.Tick(ctx)
+	if receiptReads != 1 {
+		t.Fatalf("expected a single receipt lookup, got %d", receiptReads)
+	}
+}
+
 func TestInvoiceWithNullStructuredResultPersistsCheckout(t *testing.T) {
 	f := setup(t)
 	ctx := t.Context()

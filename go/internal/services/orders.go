@@ -124,6 +124,13 @@ func (s *Orders) CheckClient(ctx context.Context, id int, actor int64) error {
 	return s.DB.Tx(ctx, func(q pgx.Tx) error { _, _, err := s.clientOrder(ctx, q, id, actor); return err })
 }
 
+func (s *Orders) HasClientOrder(ctx context.Context, actor int64) (bool, error) {
+	var found bool
+	err := s.DB.QueryRow(ctx, `select exists(select 1 from clients c join work_orders w on w.client_id=c.id
+		where w.business_id=$1 and c.tg_id=$2)`, s.BusinessID, actor).Scan(&found)
+	return found, err
+}
+
 func (s *Orders) Create(ctx context.Context, actor int64, name, contact, asset string) (db.Order, error) {
 	name, asset = strings.TrimSpace(name), strings.TrimSpace(asset)
 	if name == "" || asset == "" || utf8.RuneCountInString(name) > 128 || utf8.RuneCountInString(asset) > 500 {
@@ -234,7 +241,7 @@ func (s *Orders) ProposeTranscript(ctx context.Context, id int, actor int64, tra
 	}
 	parsed, err := s.Parser.Parse(ctx, transcript, s.Catalog)
 	if err != nil {
-		return Draft{}, FlowError(err.Error())
+		return Draft{}, err
 	}
 	return s.Propose(ctx, id, actor, parsed.Requests, parsed.Unmatched, voiceAt, &order.Revision)
 }

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -255,7 +256,11 @@ func (s *Service) applyReply(ctx context.Context, tx Tx, order Order, client Cli
 func decline(ctx context.Context, tx Tx, order Order, draft *Approval, rows []Line, evidenceID int64, finished bool) error {
 	state := paymentDeclined
 	text := fmt.Sprintf("Клиент отказался от ссылки на оплату выполненных допработ (%s).", money(draft.amount()))
-	if !finished {
+	var buttons []noticeButton
+	if finished {
+		target := OfferRef{OrderID: order.ID, DraftID: draft.ID, Version: draft.Details.id("offer_version")}
+		buttons = []noticeButton{{"Запросить оплату снова", "x_reoffer", target.target()}}
+	} else {
 		state = declined
 		text = fmt.Sprintf("Клиент отказался от допработ на %s.\n%s", money(draft.amount()), itemsText(rows))
 		if err := updateLines(ctx, tx, rows, declined); err != nil {
@@ -265,7 +270,7 @@ func decline(ctx context.Context, tx Tx, order Order, draft *Approval, rows []Li
 	if err := changeState(ctx, tx, draft, state, nil); err != nil {
 		return err
 	}
-	return tell(ctx, tx, order.ID, order.MasterTGID, fmt.Sprintf("decline:%d", evidenceID), text, nil, "")
+	return tell(ctx, tx, order.ID, order.MasterTGID, fmt.Sprintf("decline:%d", evidenceID), text, buttons, "")
 }
 
 func (s *Service) selectedLines(rows []Line, picked []selection) ([]Line, error) {
@@ -362,6 +367,7 @@ func (s *Service) ConfirmSelection(ctx context.Context, orderID, previewID int64
 		}
 		details := maps.Clone(evidence.Details)
 		details["classification"], details["confirmed_message_id"], details["confirmed_event_key"] = partial, action.MessageID, action.EventKey
+		details["confirmed_at"] = s.now().Format(time.RFC3339Nano)
 		if err = tx.UpdateApprovalDetails(ctx, evidence.ID, details); err != nil {
 			return err
 		}

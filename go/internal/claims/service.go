@@ -698,7 +698,7 @@ func (s *Service) Reject(ctx context.Context, claimID int64, version int, action
 
 func claimResolutionText(order int64, decision string) string {
 	message := map[string]string{
-		redo:                "владелец предложил повторный осмотр. Свяжитесь с сервисом, чтобы выбрать время.",
+		redo:                "согласован повторный осмотр. Запросите время у мастера.",
 		reject:              "владелец отклонил претензию. За подробностями обратитесь в сервис.",
 		"proposal_rejected": "владелец отклонил предложенное решение. Уточните дальнейшие действия в сервисе.",
 	}[decision]
@@ -724,7 +724,71 @@ func closeClaim(tx Tx, r ownerClaim, action HumanAction, accept bool) error {
 	if err := audit(tx, r.order.ID, tool, true, reason); err != nil {
 		return err
 	}
-	return notify(tx, r.order.ID, r.claim.Actor, "claim_resolution", strconv.FormatInt(r.claim.ID, 10), fields(map[string]any{
+	key := strconv.FormatInt(r.claim.ID, 10)
+	if err := notify(tx, r.order.ID, r.claim.Actor, "claim_resolution", key, fields(map[string]any{
 		"claim_id": r.claim.ID, "decision": decision, "message": message,
-	}))
+	})); err != nil || decision != redo {
+		return err
+	}
+	return notify(tx, r.order.ID, r.order.MasterTelegramID, "claim_redo_master", key, fields(map[string]any{"claim_id": r.claim.ID}))
+}
+
+func redoClaim(tx Tx, claimID int64) (*Approval, error) {
+	claim, err := tx.Approval(claimID)
+	if err != nil {
+		return nil, err
+	}
+	if claim == nil || claim.Type != claimType || field[string](claim.Details, "state") != approved || field[string](claim.Details, "decision") != redo {
+		return nil, FlowError("Запись на повторный осмотр недоступна.")
+	}
+	return claim, nil
+}
+
+func (s *Service) RequestVisit(ctx context.Context, claimID, actor int64) error {
+	return s.store.Transaction(ctx, func(tx Tx) error {
+		claim, err := redoClaim(tx, claimID)
+		if err != nil {
+			return err
+		}
+		order, err := s.clientOrder(tx, claim.OrderID, actor)
+		if err != nil {
+			return err
+		}
+		if claim.Actor != actor {
+			return FlowError("Претензия не найдена.")
+		}
+		return notify(tx, order.ID, order.MasterTelegramID, "claim_visit_request", strconv.FormatInt(claimID, 10), fields(map[string]any{"claim_id": claimID}))
+	})
+}
+
+func (s *Service) SuggestVisit(ctx context.Context, claimID, actor int64, action *HumanAction) error {
+	return s.store.Transaction(ctx, func(tx Tx) error {
+		claim, err := redoClaim(tx, claimID)
+		if err != nil {
+			return err
+		}
+		order, err := tx.Order(claim.OrderID, true)
+		if err != nil {
+			return err
+		}
+		if order == nil || order.BusinessID != s.businessID || order.MasterTelegramID != actor {
+			return FlowError("Заказ не найден.")
+		}
+		business, err := mustRow(tx.Business(s.businessID, false))
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(business.MasterIDs, actor) {
+			return FlowError("Действие доступно мастеру.")
+		}
+		if action == nil {
+			return nil
+		}
+		text := strings.TrimSpace(action.Text)
+		if text == "" || utf8.RuneCountInString(text) > 240 {
+			return FlowError("Укажите дату и время сообщением до 240 символов.")
+		}
+		key := fmt.Sprintf("%d:%s", claimID, action.EventKey)
+		return notify(tx, order.ID, claim.Actor, "claim_visit_time", key, fields(map[string]any{"claim_id": claimID, "time": text}))
+	})
 }

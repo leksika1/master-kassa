@@ -199,7 +199,13 @@ func (a analytics) extraWork(ctx context.Context, p Period, outcome string) (rep
 				continue
 			}
 		}
-		if !p.contains(response.CreatedAt) {
+		recordedAt := response.CreatedAt
+		if hasResponse && decision(response) == "partial" {
+			if confirmedAt := providerTime(response.Details["confirmed_at"]); confirmedAt != nil {
+				recordedAt = *confirmedAt
+			}
+		}
+		if !p.contains(recordedAt) {
 			continue
 		}
 		name, amount := label(line.Name), line.Total

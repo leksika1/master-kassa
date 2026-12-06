@@ -185,6 +185,8 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 		switch name {
 		case "/start":
 			return r.start(ctx, m, args)
+		case "/help":
+			return r.help(ctx, m)
 		case "/new":
 			return r.newOrder(ctx, m)
 		case "/orders":

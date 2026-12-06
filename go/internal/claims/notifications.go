@@ -122,13 +122,27 @@ func RenderNotification(notification Notification) ([]RenderedMessage, bool) {
 		prefix = fmt.Sprintf("Претензия №%d. ", claimID)
 	}
 	var text string
+	var controls Keyboard
 	switch notification.Kind {
 	case "claim_proposal":
 		text, markup := proposalCard(data)
 		text = fmt.Sprintf("Заказ №%d. %s", notification.OrderID, text)
 		return splitCard(text, markup), true
 	case "claim_resolution":
-		text = fmt.Sprintf("Претензия №%d. %s", claimID, field[string](data, "message"))
+		decision := field[string](data, "decision")
+		text = fmt.Sprintf("Заказ №%d. Претензия №%d. %s", notification.OrderID, claimID, claimResolutionText(notification.OrderID, decision))
+		if decision == redo {
+			controls = Keyboard{{button("Запросить время", "visit", claimID, 0, 0)}}
+		}
+	case "claim_redo_master", "claim_visit_request":
+		text = "Клиент просит согласовать время повторного осмотра."
+		if notification.Kind == "claim_redo_master" {
+			text = fmt.Sprintf("По претензии №%d согласован повторный осмотр.", claimID)
+		}
+		text = fmt.Sprintf("Заказ №%d. %s", notification.OrderID, text)
+		controls = Keyboard{{button("Предложить время", "suggest_visit", claimID, 0, 0)}}
+	case "claim_visit_time":
+		text = fmt.Sprintf("Заказ №%d. Мастер предлагает время повторного осмотра\n%s", notification.OrderID, field[string](data, "time"))
 	case "refund_status":
 		amount, _ := parseDecimal(field[string](data, "amount"))
 		status := "отменён."
@@ -155,7 +169,7 @@ func RenderNotification(notification Notification) ([]RenderedMessage, bool) {
 	default:
 		return nil, false
 	}
-	return []RenderedMessage{{Text: text}}, true
+	return []RenderedMessage{{Text: text, Keyboard: controls}}, true
 }
 
 func fiscalSuffix(data Fields) string {

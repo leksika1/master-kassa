@@ -80,6 +80,7 @@ type Tx interface {
 	// HasUnpaidExtra mirrors Orders.close: any approved/done extra line with no
 	// succeeded extra payment on the same order and master approval (null is unpaid).
 	HasUnpaidExtra(ctx context.Context, orderID int64) (bool, error)
+	HasActiveExtraPayment(ctx context.Context, orderID, masterApprovalID int64) (bool, error)
 	// Notify mirrors repositories.notify: insert once by key, atomically with state changes.
 	Notify(context.Context, Notification) error
 	// Audit mirrors services.extra_work.audit: append to audit_log.
