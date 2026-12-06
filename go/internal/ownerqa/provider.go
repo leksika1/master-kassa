@@ -158,10 +158,10 @@ func decimalString(d decimal.Decimal) string {
 }
 
 type moneyItem struct {
-	id, status, createdAt, description string
-	hasCreatedAt                       bool
-	orderID                            int64
-	amount                             decimal.Decimal
+	id, status, createdAt string
+	hasCreatedAt          bool
+	orderID               int64
+	amount                decimal.Decimal
 }
 
 func readMoney(row map[string]any, orderID int64) (moneyItem, error) {
@@ -176,7 +176,7 @@ func readMoney(row map[string]any, orderID int64) (moneyItem, error) {
 	created, hasCreated := row["created_at"].(string)
 	return moneyItem{
 		id: textValue(row["id"]), orderID: orderID, status: status, amount: amount,
-		createdAt: created, hasCreatedAt: hasCreated, description: label(textValue(row["description"])),
+		createdAt: created, hasCreatedAt: hasCreated,
 	}, nil
 }
 
@@ -185,17 +185,11 @@ func (r moneyItem) data() map[string]any {
 	if r.hasCreatedAt {
 		item["created_at"] = r.createdAt
 	}
-	if r.description != "" {
-		item["description"] = r.description
-	}
 	return item
 }
 
 func (r moneyItem) text() string {
 	line := fmt.Sprintf("Заказ №%d · %s · %s", r.orderID, providerStatuses[r.status], money(r.amount))
-	if r.description != "" {
-		line += " · " + r.description
-	}
 	return line
 }
 

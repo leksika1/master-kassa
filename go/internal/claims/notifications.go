@@ -125,6 +125,7 @@ func RenderNotification(notification Notification) ([]RenderedMessage, bool) {
 	switch notification.Kind {
 	case "claim_proposal":
 		text, markup := proposalCard(data)
+		text = fmt.Sprintf("Заказ №%d. %s", notification.OrderID, text)
 		return splitCard(text, markup), true
 	case "claim_resolution":
 		text = fmt.Sprintf("Претензия №%d. %s", claimID, field[string](data, "message"))

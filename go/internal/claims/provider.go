@@ -16,9 +16,9 @@ func validProviderID(id string) bool {
 
 func paymentStatus(status string) string {
 	switch status {
-	case "succeeded", "paid":
+	case "succeeded":
 		return succeeded
-	case "canceled", "expired":
+	case "canceled":
 		return canceled
 	case "pending", "waiting_for_capture":
 		return pending

@@ -5,18 +5,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/leksika1/master-kassa/go/internal/services"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/leksika1/master-kassa/go/internal/services"
 )
 
 var errTelegram = errors.New("Telegram request failed")
 var errRejected = errors.New("Telegram rejected request")
+var errNotSent = errors.New("Telegram connection failed before sending request")
 
 type RetryAfter time.Duration
 
@@ -58,6 +62,14 @@ type Update struct {
 }
 
 func (a *API) request(ctx context.Context, method, contentType string, body io.Reader, out any) error {
+	var connected atomic.Bool
+	_, traceable := a.HTTP.Transport.(*http.Transport)
+	if traceable || a.HTTP.Transport == nil {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		})
+		traceable = true
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.Base, "/")+"/bot"+a.Token+"/"+method, body)
 	if err != nil {
 		return errTelegram
@@ -65,6 +77,10 @@ func (a *API) request(ctx context.Context, method, contentType string, body io.R
 	req.Header.Set("Content-Type", contentType)
 	resp, err := a.HTTP.Do(req)
 	if err != nil {
+		// net/http assigns a connection after dialing and any proxy or TLS handshake.
+		if traceable && !connected.Load() {
+			return errNotSent
+		}
 		return errTelegram
 	}
 	defer resp.Body.Close()

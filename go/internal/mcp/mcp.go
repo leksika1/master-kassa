@@ -129,13 +129,24 @@ func Items(data Object) ([]Object, error) {
 	}
 	return rows, nil
 }
-func Status(data Object) (string, error) {
+func PaymentStatus(data Object) (string, error) {
+	switch status := Text(data, "status"); status {
+	case domain.Succeeded, domain.Canceled:
+		return status, nil
+	case domain.Pending, "waiting_for_capture":
+		return domain.Pending, nil
+	default:
+		return "", ErrResponse
+	}
+}
+
+func InvoiceStatus(data Object) (string, error) {
 	switch Text(data, "status") {
 	case "paid", "succeeded":
 		return domain.Succeeded, nil
 	case "expired", "canceled":
 		return domain.Canceled, nil
-	case "pending", "waiting_for_capture":
+	case "pending":
 		return domain.Pending, nil
 	default:
 		return "", ErrResponse
@@ -216,9 +227,16 @@ func WriteResult(tool string, raw Object, expected decimal.Decimal, mode string)
 	if err != nil || amountErr != nil || !amount.Equal(expected) {
 		return nil, ErrResponse
 	}
-	status, err := Status(raw)
-	if tool == "create_refund" {
+	var status string
+	switch tool {
+	case "create_payment":
+		status, err = PaymentStatus(raw)
+	case "create_invoice":
+		status, err = InvoiceStatus(raw)
+	case "create_refund":
 		status, err = RefundStatus(raw)
+	default:
+		return nil, ErrResponse
 	}
 	if err != nil {
 		return nil, err
