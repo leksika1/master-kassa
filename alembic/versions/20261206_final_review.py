@@ -20,4 +20,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(sa.text("""
+        LOCK TABLE payment_ops IN ACCESS EXCLUSIVE MODE;
+    """))
+    op.execute(sa.text("""
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM payment_ops WHERE candidate_provider_id IS NOT NULL) THEN
+                RAISE EXCEPTION 'Downgrade would lose candidate_provider_id; reconcile candidates first';
+            END IF;
+        END
+        $$;
+    """))
     op.drop_column("payment_ops", "candidate_provider_id")

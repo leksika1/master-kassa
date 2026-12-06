@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, ValidationInfo, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     master_tg_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     telegram_bot_token: SecretStr | None = None
     telegram_proxy: SecretStr | None = None
+    production: bool = False
     yookassa_mcp_token: SecretStr | None = None
     mcp_timeout_seconds: float = Field(default=12, gt=0, le=120)
     mcp_read_attempts: int = Field(default=3, ge=1, le=5)
@@ -44,6 +45,16 @@ class Settings(BaseSettings):
     reminder_hours: float = Field(default=24, gt=0)
     owner_digest_enabled: bool = False
     owner_digest_time: time = time(9)
+
+    @model_validator(mode="after")
+    def validate_production_mcp(self):
+        if self.production and self.mcp_mode != "real":
+            raise ValueError("Укажите MCP_MODE=real в production.")
+        if self.production and (
+            self.yookassa_mcp_token is None or not self.yookassa_mcp_token.get_secret_value().strip()
+        ):
+            raise ValueError("Укажите YOOKASSA_MCP_TOKEN в production.")
+        return self
 
     @field_validator("telegram_proxy", "llm_proxy")
     @classmethod

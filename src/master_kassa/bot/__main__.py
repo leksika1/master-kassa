@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
-from master_kassa.db.session import connect
+from master_kassa.db.session import connect, runtime_lock, watch_runtime_lock
 from master_kassa.llm.client import ChatCompletions
 from master_kassa.llm.investigation import Investigation
 from master_kassa.llm.owner_agent import OwnerChatAdapter
@@ -29,6 +29,7 @@ from master_kassa.workers.poller import Poller
 
 from . import claims, client, extra_work, master, owner, owner_qa
 from .notifications import Delivery
+from .polling import poll_telegram, shutdown_signals
 from .session import ProxiedTelegramSession, TelegramSession
 
 logger = logging.getLogger(__name__)
@@ -108,8 +109,10 @@ def load_settings() -> Settings:
         return Settings()
     except ValidationError as exc:
         for error in exc.errors(include_input=False, include_context=False, include_url=False):
-            if error["loc"] in {("telegram_proxy",), ("llm_proxy",), ("owner_tg_ids",)}:
+            if error["loc"] in {("telegram_proxy",), ("llm_proxy",), ("owner_tg_ids",), ("mcp_mode",), ("production",)}:
                 raise SystemExit(f"{error['loc'][0].upper()}: {error['msg']}") from None
+            if not error["loc"]:
+                raise SystemExit(error["msg"]) from None
         raise
 
 
@@ -135,8 +138,13 @@ async def main():
 
     catalog = load_catalog(settings.codifier_path)
     engine, sessions = connect(settings.database_connection_url)
+    stopping = asyncio.Event()
     async with AsyncExitStack() as exit_stack:
+        exit_stack.enter_context(shutdown_signals(stopping))
         exit_stack.push_async_callback(engine.dispose)
+        if settings.production and engine.dialect.name != "postgresql":
+            raise SystemExit("Для production требуется PostgreSQL.")
+        lock_connection = await exit_stack.enter_async_context(runtime_lock(engine))
         transport = (FakeYooKassaMCP() if settings.mcp_mode == "fake" else YooKassaMCP(
             settings.yookassa_mcp_token, settings.mcp_timeout_seconds, settings.mcp_read_attempts,
         ))
@@ -159,16 +167,24 @@ async def main():
         else:
             stt = LocalWhisper(settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type)
         bot = await exit_stack.enter_async_context(build_bot(settings))
-        # Prove the bot is reachable before starting background work.
-        profile = await bot.me()
-        return_url = (settings.payment_return_url if settings.payment_return_url != "https://t.me/"
-                      else f"https://t.me/{profile.username}")
         runtime, dp, delivery = await build_runtime(
-            settings, sessions, catalog, transport, chat, stt, bot, return_url=return_url,
+            settings, sessions, catalog, transport, chat, stt, bot,
         )
+        if stopping.is_set():
+            return
+        await dp.emit_startup(bot=bot)
+        exit_stack.push_async_callback(dp.emit_shutdown, bot=bot)
         tasks = start_runtime_tasks(settings, runtime, dp, delivery)
+        polling = asyncio.create_task(poll_telegram(bot, dp, runtime.billing.guard, stopping))
+        tasks.append(polling)
         try:
-            await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
+            if lock_connection is not None:
+                tasks.append(asyncio.create_task(watch_runtime_lock(lock_connection)))
+            finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in finished:
+                task.result()
+            if polling not in finished:
+                raise RuntimeError("A background task stopped unexpectedly")
         finally:
             for task in tasks:
                 task.cancel()
