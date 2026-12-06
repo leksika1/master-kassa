@@ -144,8 +144,11 @@ func TestClaimCommandOrderPaginationAndStaleIntake(t *testing.T) {
 	if _, err := router.callback(t.Context(), cb, session); err != nil || session.State() != "" {
 		t.Fatalf("order selection did not submit: %v", err)
 	}
-	if _, err := router.callback(t.Context(), cb, session); err == nil || !strings.Contains(err.Error(), "устарел") {
-		t.Fatalf("old intake button remained active: %v", err)
+	if _, err := router.callback(t.Context(), cb, &testSession{}); err != nil {
+		t.Fatalf("saved claim was not acknowledged after losing the session: %v", err)
+	}
+	if len(f.db.approvals) != 1 || !strings.Contains(messenger.sent[len(messenger.sent)-1].Text, "Претензия №1") {
+		t.Fatalf("replay did not acknowledge the existing claim: %+v", messenger.sent)
 	}
 	claim := f.db.approvals[1]
 	if claim.MessageID != 22 || claim.EventKey != "msg:22" || claim.Text != msg.Text || claim.OrderID != orderID {

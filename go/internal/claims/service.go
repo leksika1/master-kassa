@@ -173,20 +173,55 @@ func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction)
 	if err != nil {
 		return claim.ID, err
 	}
-	err = s.store.Transaction(ctx, func(tx Tx) error {
+	return claim.ID, s.finishInvestigation(ctx, orderID, claim.ID, details)
+}
+
+func (s *Service) ExistingSubmission(ctx context.Context, actor int64, event string) (*Approval, error) {
+	var saved *Approval
+	err := s.store.Transaction(ctx, func(tx Tx) error {
+		var err error
+		saved, err = tx.ClaimByMessage(s.businessID, actor, event)
+		return err
+	})
+	return saved, err
+}
+
+func (s *Service) RecoverInvestigations(ctx context.Context) error {
+	pending, err := s.store.PendingInvestigations(ctx, s.businessID, s.clock.Now().Add(-investigationDeadline))
+	if err != nil {
+		return err
+	}
+	for _, claim := range pending {
+		if err := s.finishInvestigation(ctx, claim.OrderID, claim.ID, manualReview()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) finishInvestigation(ctx context.Context, orderID, claimID int64, details Fields) error {
+	return s.store.Transaction(ctx, func(tx Tx) error {
 		order, err := mustRow(tx.Order(orderID, true))
 		if err != nil {
 			return err
 		}
-		saved, err := mustRow(tx.Approval(claim.ID))
+		if order.BusinessID != s.businessID {
+			return nil
+		}
+		saved, err := tx.Approval(claimID)
 		if err != nil {
 			return err
 		}
-		if !maps.EqualFunc(initial, saved.Details, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+		if saved == nil || saved.Type != claimType || saved.OrderID != orderID ||
+			!maps.EqualFunc(manualReview(), saved.Details, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
 			return nil
 		}
+		hasCard, err := tx.HasProposalCard(orderID, claimID)
+		if err != nil || hasCard {
+			return err
+		}
 		business, err := mustRow(tx.Business(order.BusinessID, false))
-		if err != nil {
+		if err != nil || len(business.OwnerIDs) == 0 {
 			return err
 		}
 		saved.Details = details
@@ -203,7 +238,6 @@ func (s *Service) Submit(ctx context.Context, orderID int64, action HumanAction)
 		}
 		return ownerCards(tx, *order, *business, *saved)
 	})
-	return claim.ID, err
 }
 
 func manualReview() Fields {

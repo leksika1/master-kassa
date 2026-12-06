@@ -245,6 +245,32 @@ func (tx *memoryTx) HasClientReply(_ context.Context, actor int64, event string)
 	return false, nil
 }
 
+func (s *memoryStore) HasAwaitingOffer(ctx context.Context, businessID, actor int64) (bool, error) {
+	var found bool
+	err := s.InTx(ctx, func(tx Tx) error {
+		mem := tx.(*memoryTx)
+		for _, claim := range mem.approvals {
+			order := mem.orders[claim.OrderID]
+			if order.BusinessID == businessID && order.Status != closed && mem.clients[order.ClientID].TGID == actor &&
+				claim.Type == DraftType && claim.Details.text("state") == awaiting {
+				found = true
+				break
+			}
+		}
+		return nil
+	})
+	return found, err
+}
+func (tx *memoryTx) UncertainOffer(_ context.Context, business, actor, orderID int64, target string) (*Notification, error) {
+	for _, notice := range tx.notices {
+		order := tx.orders[notice.OrderID]
+		if notice.Kind == NoticeKind && order.BusinessID == business && order.Status != closed &&
+			notice.OrderID == orderID && notice.Recipient == actor && notice.Data.flag("test_uncertain") && notice.Data.text("offer") == target {
+			return &notice, nil
+		}
+	}
+	return nil, nil
+}
 func (tx *memoryTx) DeliveredOffer(_ context.Context, businessID, actor, messageID int64) (*Notification, error) {
 	for _, notice := range tx.notices {
 		order := tx.orders[notice.OrderID]

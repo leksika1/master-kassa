@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -56,7 +57,7 @@ func (r *Runtime) RegisterFeatures(ctx context.Context, settings config.Settings
 		ownerLLM = ownerChat{chat}
 	}
 	provider := featureReader{r.Billing.Guard}
-	f := &featureRoutes{sessions: make(map[int64]*featureSession),
+	f := &featureRoutes{botID: r.BotID, sessions: make(map[int64]*featureSession),
 		commands: make(map[string]featureCommand), callbacks: make(map[string]featureCallback)}
 	r.features = f
 	extra := extrawork.New(business, services.ExtraStore{Orders: r.Orders}, extraGuard{r.Billing.Guard}, estimateAdapter{r.Orders}, estimateAdapter{r.Orders}, extraLLM, nil)
@@ -422,12 +423,14 @@ func (m ownerMessenger) SendMessage(ctx context.Context, chat int64, text string
 type featureCommand func(context.Context, *Message, string, *featureSession) error
 type featureCallback func(context.Context, *Callback, []string, *featureSession) (bool, error)
 type featureRoutes struct {
-	sessions  map[int64]*featureSession
-	commands  map[string]featureCommand
-	callbacks map[string]featureCallback
-	extraText []extrawork.MessageHandler
-	claimText []func(context.Context, claims.Message, claims.Session) (bool, error)
-	owner     ownerqa.MessageHandler
+	botID      int64
+	sessionsMu sync.Mutex
+	sessions   map[int64]*featureSession
+	commands   map[string]featureCommand
+	callbacks  map[string]featureCallback
+	extraText  []extrawork.MessageHandler
+	claimText  []func(context.Context, claims.Message, claims.Session) (bool, error)
+	owner      ownerqa.MessageHandler
 }
 type featureSession struct{ extra extrawork.Session }
 
@@ -448,6 +451,8 @@ func (s *featureSession) Set(key string, value any) {
 	s.extra.Data[key] = value
 }
 func (f *featureRoutes) session(chat int64) *featureSession {
+	f.sessionsMu.Lock()
+	defer f.sessionsMu.Unlock()
 	s := f.sessions[chat]
 	if s == nil {
 		s = &featureSession{}
@@ -471,7 +476,7 @@ func (f *featureRoutes) text(ctx context.Context, m *Message) error {
 	s := f.session(m.Chat.ID)
 	defer f.prune(m.Chat.ID)
 	for _, h := range f.extraText {
-		ok, err := h(ctx, extraMessage(m, ""), &s.extra)
+		ok, err := h(ctx, f.extraMessage(m, ""), &s.extra)
 		if ok || err != nil {
 			return err
 		}
@@ -485,14 +490,25 @@ func (f *featureRoutes) text(ctx context.Context, m *Message) error {
 	return f.ownerMessage(ctx, m, "", s.State() != "")
 }
 func (f *featureRoutes) prune(chat int64) {
+	f.sessionsMu.Lock()
+	defer f.sessionsMu.Unlock()
 	if s := f.sessions[chat]; s != nil && s.State() == "" && len(s.extra.Data) == 0 {
 		delete(f.sessions, chat)
 	}
 }
-func extraMessage(m *Message, args string) extrawork.Message {
+func (f *featureRoutes) extraMessage(m *Message, args string) extrawork.Message {
 	out := extrawork.Message{Actor: m.From.ID, ChatID: m.Chat.ID, ID: m.ID, Text: m.Text, CommandArgs: args}
 	if m.ReplyTo != nil {
 		out.ReplyTo = m.ReplyTo.ID
+		if f.botID > 0 && m.ReplyTo.From != nil && m.ReplyTo.From.ID == f.botID && m.ReplyTo.ReplyMarkup != nil {
+			for _, row := range m.ReplyTo.ReplyMarkup.Rows {
+				for _, button := range row {
+					if strings.HasPrefix(button.Callback, "mk:x_reply:") && out.OfferButton == "" {
+						out.OfferButton = button.Callback
+					}
+				}
+			}
+		}
 	}
 	if m.Voice != nil {
 		out.Voice = &extrawork.Voice{ID: m.Voice.FileID, DurationSeconds: m.Voice.Duration, SizeBytes: int64(m.Voice.FileSize)}
@@ -504,7 +520,7 @@ type extraRouter struct{ f *featureRoutes }
 
 func (a extraRouter) Command(name string, h extrawork.MessageHandler) {
 	a.f.commands[name] = func(ctx context.Context, m *Message, args string, s *featureSession) error {
-		_, err := h(ctx, extraMessage(m, args), &s.extra)
+		_, err := h(ctx, a.f.extraMessage(m, args), &s.extra)
 		return err
 	}
 }

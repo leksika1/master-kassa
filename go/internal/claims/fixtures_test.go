@@ -55,6 +55,32 @@ func (m *memoryStore) Transaction(ctx context.Context, work func(Tx) error) erro
 	return nil
 }
 
+func (m *memoryStore) PendingInvestigations(ctx context.Context, business int64, expired time.Time) ([]InvestigationRef, error) {
+	var pending []InvestigationRef
+	err := m.Transaction(ctx, func(tx Tx) error {
+		data := tx.(*memoryTx)
+		for _, claim := range data.approvals {
+			if claim.Type != claimType || data.orders[claim.OrderID].BusinessID != business || claim.CreatedAt.After(expired) ||
+				field[string](claim.Details, "state") != review || field[int](claim.Details, "version") != 1 {
+				continue
+			}
+			exists, _ := tx.HasProposalCard(claim.OrderID, claim.ID)
+			if !exists {
+				pending = append(pending, InvestigationRef{claim.OrderID, claim.ID})
+			}
+		}
+		return nil
+	})
+	return pending, err
+}
+func (m *memoryTx) HasProposalCard(order, claim int64) (bool, error) {
+	for _, notice := range m.notices {
+		if notice.OrderID == order && notice.Kind == "claim_proposal" && field[int64](notice.Data, "claim_id") == claim {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (m *memoryStore) ClientOrders(_ context.Context, businessID, actor int64) ([]OrderChoice, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

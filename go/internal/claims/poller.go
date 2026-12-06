@@ -11,15 +11,17 @@ import (
 )
 
 const (
-	reservationTimeout = 10 * time.Minute
-	refundClockSkew    = 2 * time.Minute
-	refundMatchWindow  = 10 * time.Minute
-	noRefundReceipt    = "not_applicable"
+	reservationTimeout    = 10 * time.Minute
+	investigationDeadline = 90 * time.Second
+	refundClockSkew       = 2 * time.Minute
+	refundMatchWindow     = 10 * time.Minute
+	noRefundReceipt       = "not_applicable"
 )
 
-// RegisterPoller adds the refunds handler to the shared worker tick.
+// RegisterPoller adds refund reconciliation and claim recovery to the shared worker.
 func RegisterPoller(router PollerRouter, service *Service) {
 	router.OnTick("refunds", service.PollRefunds)
+	router.OnTick("claims", service.RecoverInvestigations)
 }
 
 // PollRefunds mirrors Poller._poll_refunds and isolates each operation.

@@ -86,7 +86,10 @@ type Audit struct {
 // Store maps the feature to the shared Alembic schema. Missing rows returned
 // by Tx lookups are nil with no error. Transactions must use read committed
 // visibility, expose detached snapshots, and persist only explicit writes.
+type InvestigationRef struct{ OrderID, ID int64 }
+
 type Store interface {
+	PendingInvestigations(ctx context.Context, businessID int64, expired time.Time) ([]InvestigationRef, error)
 	// ClientOrders mirrors Claims.choices: tenant + client Telegram ID, with asset descriptions.
 	ClientOrders(ctx context.Context, businessID, actor int64) ([]OrderChoice, error)
 	// Transaction mirrors sessions.begin; return the callback error after rollback.
@@ -116,6 +119,7 @@ type Tx interface {
 	InsertApproval(approval Approval) (int64, error)
 	// SaveApproval updates details and valid_until on the existing row.
 	SaveApproval(approval Approval) error
+	HasProposalCard(orderID, claimID int64) (bool, error)
 	// Payment mirrors session.get(PaymentOp).
 	Payment(id int64) (*Payment, error)
 	// Payments mirrors ClaimTools.load_order and Claims.payment_choices; return all rows for the order.

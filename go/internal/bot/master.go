@@ -29,7 +29,7 @@ func (r *Runtime) newOrder(ctx context.Context, m *Message) error {
 	if !slices.Contains(business.Masters, m.From.ID) {
 		return services.FlowError("Команда доступна мастеру.")
 	}
-	r.state[m.Chat.ID] = &dialog{kind: "name"}
+	r.setDialog(m.Chat.ID, &dialog{kind: "name"})
 	return r.say(ctx, m.Chat.ID, "Как зовут клиента?", nil)
 }
 func (r *Runtime) intake(ctx context.Context, m *Message, state *dialog) error {
@@ -52,7 +52,7 @@ func (r *Runtime) intake(ctx context.Context, m *Message, state *dialog) error {
 	if err != nil {
 		return err
 	}
-	delete(r.state, m.Chat.ID)
+	r.setDialog(m.Chat.ID, nil)
 	link := "https://t.me/" + r.BotName + "?start=" + order.Token
 	png, err := qrcode.Encode(link, qrcode.Medium, 256)
 	if err != nil {
@@ -106,10 +106,10 @@ func (r *Runtime) masterAction(ctx context.Context, cb *Callback, verb string, i
 			return services.FlowError("Эту смету уже нельзя изменить.")
 		}
 		if verb == "draft" {
-			r.state[chat] = &dialog{kind: "transcript", order: id, revision: order.Revision}
+			r.setDialog(chat, &dialog{kind: "transcript", order: id, revision: order.Revision})
 			return r.say(ctx, chat, "Пришлите список работ голосом или текстом.", nil)
 		}
-		r.state[chat] = &dialog{kind: "manual", order: id, revision: order.Revision}
+		r.setDialog(chat, &dialog{kind: "manual", order: id, revision: order.Revision})
 		catalog := []string{}
 		example := ""
 		for _, item := range r.Orders.Catalog.Items {
@@ -195,7 +195,7 @@ func (r *Runtime) transcript(ctx context.Context, m *Message, state *dialog) err
 	if err != nil {
 		return err
 	}
-	delete(r.state, m.Chat.ID)
+	r.setDialog(m.Chat.ID, nil)
 	return r.showDraft(ctx, m.Chat.ID, state.order, draft)
 }
 func (r *Runtime) manual(ctx context.Context, m *Message, state *dialog) error {
@@ -216,6 +216,6 @@ func (r *Runtime) manual(ctx context.Context, m *Message, state *dialog) error {
 	if err != nil {
 		return err
 	}
-	delete(r.state, m.Chat.ID)
+	r.setDialog(m.Chat.ID, nil)
 	return r.showDraft(ctx, m.Chat.ID, state.order, draft)
 }

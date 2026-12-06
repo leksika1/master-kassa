@@ -37,9 +37,10 @@ type Message struct {
 		ID   int64
 		Type string
 	}
-	Text    string
-	ReplyTo *Message `json:"reply_to_message"`
-	Voice   *struct {
+	Text        string
+	ReplyTo     *Message  `json:"reply_to_message"`
+	ReplyMarkup *Keyboard `json:"reply_markup"`
+	Voice       *struct {
 		FileID   string `json:"file_id"`
 		FileSize int    `json:"file_size"`
 		Duration int
@@ -137,9 +138,11 @@ func waitTelegramRetry(ctx context.Context, delay time.Duration, err error) bool
 		return true
 	}
 }
-func (a *API) updates(ctx context.Context, offset int64) ([]Update, error) {
+func (a *API) updates(ctx context.Context, offset int64, timeout int) ([]Update, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	var result []Update
-	err := a.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": 10, "allowed_updates": []string{"callback_query", "message"}}, &result)
+	err := a.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": timeout, "allowed_updates": []string{"callback_query", "message"}}, &result)
 	return result, err
 }
 func (a *API) acknowledge(ctx context.Context, offset int64) error {

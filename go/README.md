@@ -1,10 +1,10 @@
 # Мастер-Касса на Go
 
-Go-бот использует ту же PostgreSQL-схему и конфигурацию, что и Python-версия. Команды Telegram, допработы, претензии и кабинет владельца работают через один диспетчер. Один фоновый цикл опрашивает платежи и возвраты, восстанавливает выдачу ссылок по допработам и запускает сводку. Доставка Telegram обрабатывает очередь отдельно. Записи в ЮKassa выполняются через RulesGuard.
+Go-бот использует ту же PostgreSQL-схему и конфигурацию, что и Python-версия. Команды Telegram, допработы, претензии и кабинет владельца работают через один диспетчер. Один фоновый цикл опрашивает платежи и возвраты, восстанавливает выдачу ссылок по допработам и прерванные расследования претензий, а также запускает сводку. Доставка Telegram обрабатывает очередь отдельно. Записи в ЮKassa выполняются через RulesGuard.
 
 ## Сборка и запуск
 
-Примените миграции из актуальной Python-версии к целевой PostgreSQL через `python -m alembic upgrade head`. Из корня worktree соберите и запустите бот.
+Примените миграции к целевой PostgreSQL через `python -m alembic upgrade head`. Боту нужна ревизия `20261206_telegram_updates`. Из корня worktree соберите и запустите бота.
 
 ```powershell
 Set-Location go
@@ -38,19 +38,26 @@ Set-Location go
 . ./env.ps1
 go build ./...
 go vet ./...
-go test ./...
+go test -count=1 ./...
 go run ./cmd/codifier-check ../codifiers/auto_service.yaml ../codifiers/appliance_repair.yaml
 ```
 
-Для тестов RulesGuard с PostgreSQL задайте `GO_TEST_DATABASE_URL` и примените Alembic к тестовой базе. Из Python-worktree `release` запустите тот же black-box набор, установив `E2E_BOT_CMD` на собранный Go-бинарник и направив `TMP` и `TEMP` в доступную для записи папку.
+Для Go-тестов с PostgreSQL задайте `GO_TEST_DATABASE_URL` для тестовой базы, к которой применён `alembic upgrade head` из `fix-round3`. Тест офлайн-миграций создаёт отдельную базу в том же кластере. Для него и теста остановки локального STT можно указать `GO_TEST_PYTHON` с путём к интерпретатору из Python-окружения проекта.
+
+Запустите black-box набор из Python-worktree `fix-round3`. Укажите собранный Go-бинарник в `E2E_BOT_CMD` и задайте новую пустую папку внутри Go-worktree для `TMP` и `TEMP`.
 
 ```powershell
+$testTemp = Join-Path 'C:/Users/Lenovo/Desktop/master-kassa-wt/go-int/go/.cache' ('e2e-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Force $testTemp | Out-Null
+$env:TMP = $testTemp
+$env:TEMP = $testTemp
+$env:PYTHONDONTWRITEBYTECODE = '1'
 $env:PYTHONPATH = "$PWD/src"
 $env:E2E_BOT_CMD = '["C:/Users/Lenovo/Desktop/master-kassa-wt/go-int/go/bin/master-kassa.exe"]'
 python -m pytest -q -p no:cacheprovider tests/e2e
 ```
 
-Тестовый процесс создаёт временные базы, применяет миграции `release` и поднимает имитации Telegram, OpenAI и ЮKassa. Для уже запущенного тестового кластера задайте `E2E_DATABASE_URL`.
+Тестовый процесс создаёт временные базы, применяет миграции `fix-round3` и поднимает имитации Telegram, OpenAI и ЮKassa. Для уже запущенного тестового кластера задайте `E2E_DATABASE_URL`. В наборе 46 сценариев. При `E2E_BOT_CMD` сценарий с подменой загрузчика Whisper внутри Python пропускается. Остановка Go при зависшем загрузчике проверяется в `TestLocalCancellationTerminatesBlockedWhisperLoader`.
 
 ## Покрытие сценариев
 
@@ -59,11 +66,17 @@ python -m pytest -q -p no:cacheprovider tests/e2e
 | Приёмка, QR, доступ мастера, смета из голоса или текста, ручная правка, границы количества | `bot`, `services`, `codifier`, `llm`, `stt` | `test_master.py`, общие сценарии `flows.py` |
 | Диагностика, счёт, явное согласие на карту, чек и повтор оплаты | `services`, `rules`, `mcp`, `worker` | `test_client.py` |
 | Лимит, согласие клиента, выполнение допработ, списание, отказ и закрытие заказа | `extrawork`, `services`, `rules`, `worker` | `test_extra_work.py` |
+| Ответ на смету допработ при потерянном подтверждении доставки, с кнопкой и без неё | `bot`, `extrawork`, `services` | `test_extra_work.py` |
 | Претензия, гарантия, выбор позиций и оплата возврата по подтверждению владельца | `claims`, `rules`, `services` | `test_claims.py` |
 | Сверка внешнего возврата, проверка подменённого callback и ограничение инструментов претензии | `claims`, `rules`, `llm` | `test_claims.py`, `test_security.py` |
 | Выручка, задолженность, причины возвратов, команды и ежедневная сводка владельца | `ownerqa`, `bot`, `worker` | `test_owner.py` |
+| Календарные интервалы в запросе владельца после маскирования ПДн | `llm`, `ownerqa` | `test_owner.py` |
 | Потерянный ответ ЮKassa, некорректная страница MCP, перезапуск и повтор после Telegram `retry_after` | `bot`, `mcp`, `rules`, `worker` | `test_resilience.py` |
+| Восстановление расследования с одной карточкой на владельца | `claims`, `services`, `worker` | `test_resilience.py` |
+| До восьми чатов, порядок внутри чата и подтверждение обработанной части очереди после перезапуска | `bot`, `db` | `test_resilience.py` и `TestPollingRunsAtMostEightChats` |
+| Остановка при зависшем загрузчике Whisper | `stt` | `test_resilience.py` для Python, `TestLocalCancellationTerminatesBlockedWhisperLoader` для Go |
+| Офлайн-миграции Alembic, сохранение состояния сводки при upgrade и downgrade | `db` | `test_migrations.py` |
 
-Перед отправкой очередь перепроверяет роль получателя. Поля `delivery_uncertain_at` и `delivered_parts` фиксируют попытку и подтверждённые части сообщения. При неоднозначном исходе запись остаётся в журнале для сверки. Если в БД применена `20261206_access`, очередь сохраняет роли в `recipient_role`, а доставка сводки использует `business_participants` и `digest_deliveries`. Схема до `20261206_access` поддерживает прежний формат очереди и записей сводки.
+Перед отправкой очередь перепроверяет роль получателя. Поля `delivery_uncertain_at` и `delivered_parts` фиксируют попытку и подтверждённые части сообщения. При неоднозначном исходе запись остаётся в журнале для сверки. Если в БД применена `20261206_access`, очередь сохраняет роли в `recipient_role`, а доставка сводки использует `business_participants` и `digest_deliveries`. Таблица `handled_telegram_updates` хранит обработанные обновления по ID бота и обновления. Запись удаляется после подтверждения соответствующего смещения Telegram.
 
 Go использует PostgreSQL. Режим демо с SQLite доступен в Python. Покрытие Go измеряется средствами Go отдельно от `pytest-cov`. Для локального STT в Go требуется Python с `faster-whisper`. API STT проверяется black-box сценарием с голосовым сообщением.

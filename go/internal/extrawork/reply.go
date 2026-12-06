@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strconv"
+	"strings"
 
 	"github.com/shopspring/decimal"
 )
@@ -44,6 +46,37 @@ func (s *Service) FindReply(ctx context.Context, actor, replyTo int64) (*OfferRe
 			return err
 		}
 		draft, err := getDraft(ctx, tx, ref.OrderID, ref.DraftID)
+		if err != nil {
+			return err
+		}
+		target = &ref
+		return checkOffer(draft, ref.Version)
+	})
+	return target, err
+}
+
+// FindUncertainReply uses only a button from a reply authored by this bot.
+// The notification must still be in the uncertain state for this recipient.
+func (s *Service) FindUncertainReply(ctx context.Context, actor int64, button string) (*OfferRef, error) {
+	parts := strings.Split(button, ":")
+	if len(parts) != 4 || parts[0] != "mk" || parts[1] != "x_reply" {
+		return nil, nil
+	}
+	orderID, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || orderID <= 0 {
+		return nil, nil
+	}
+	ref, err := parseOffer(orderID, parts[3])
+	if err != nil {
+		return nil, nil
+	}
+	var target *OfferRef
+	err = s.store.InTx(ctx, func(tx Tx) error {
+		notice, err := tx.UncertainOffer(ctx, s.businessID, actor, orderID, parts[3])
+		if err != nil || notice == nil {
+			return err
+		}
+		draft, err := getDraft(ctx, tx, orderID, ref.DraftID)
 		if err != nil {
 			return err
 		}

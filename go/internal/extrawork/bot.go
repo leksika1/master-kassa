@@ -36,6 +36,7 @@ type Message struct {
 	Actor, ChatID, ID, ReplyTo int64
 	Text, CommandArgs          string
 	Voice                      *Voice
+	OfferButton                string
 }
 
 type Voice struct {
@@ -267,6 +268,9 @@ func (b *Bot) handleReplyMessage(ctx context.Context, msg Message, session *Sess
 		} else {
 			var err error
 			target, err = b.service.FindReply(ctx, msg.Actor, msg.ReplyTo)
+			if err == nil && target == nil && msg.OfferButton != "" {
+				target, err = b.service.FindUncertainReply(ctx, msg.Actor, msg.OfferButton)
+			}
 			if err != nil {
 				return true, err
 			}
@@ -285,6 +289,15 @@ func (b *Bot) handleReplyMessage(ctx context.Context, msg Message, session *Sess
 	}
 	if session.State == clientReplyState {
 		return true, b.say(ctx, msg.ChatID, "Ответьте на сообщение с актуальной сметой допработ.")
+	}
+	if msg.ReplyTo != 0 {
+		awaiting, err := b.service.store.HasAwaitingOffer(ctx, b.service.businessID, msg.Actor)
+		if err != nil {
+			return true, err
+		}
+		if awaiting {
+			return true, b.say(ctx, msg.ChatID, "Ответьте на актуальную смету допработ или нажмите в ней кнопку «Написать ответ».")
+		}
 	}
 	return false, nil
 }

@@ -145,6 +145,9 @@ func (b bot) submit(ctx context.Context, chatID, orderID, actor, source int64, c
 	if err != nil {
 		return err
 	}
+	return b.acknowledge(ctx, chatID, id, orderID)
+}
+func (b bot) acknowledge(ctx context.Context, chatID, id, orderID int64) error {
 	return b.messenger.Send(ctx, chatID, fmt.Sprintf("Претензия №%d по заказу №%d передана на рассмотрение.", id, orderID), nil)
 }
 
@@ -202,6 +205,18 @@ func (b bot) callback(ctx context.Context, cb Callback, session Session) (bool, 
 func (b bot) selectOrder(ctx context.Context, cb Callback, action claimAction, session Session) error {
 	var intake claimIntake
 	if !session.Get(intakeKey, &intake) || intake.MessageID != action.ref {
+		if action.verb == "order" {
+			existing, err := b.service.ExistingSubmission(ctx, cb.Actor, fmt.Sprintf("msg:%d", action.ref))
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				if err = b.messenger.AnswerCallback(ctx, cb.ID); err != nil {
+					return err
+				}
+				return b.acknowledge(ctx, cb.Message.ChatID, existing.ID, existing.OrderID)
+			}
+		}
 		return FlowError("Список заказов устарел. Отправьте описание проблемы снова.")
 	}
 	choices, err := b.service.Choices(ctx, cb.Actor, intake.Text)

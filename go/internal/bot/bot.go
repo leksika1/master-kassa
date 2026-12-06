@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/leksika1/master-kassa/go/internal/claims"
 	"github.com/leksika1/master-kassa/go/internal/extrawork"
@@ -21,12 +21,15 @@ import (
 
 type Runtime struct {
 	API          *API
+	Updates      UpdateJournal
+	BotID        int64
 	BotName      string
 	Orders       *services.Orders
 	Billing      *services.Billing
 	Poller       *worker.Poller
 	Speech       stt.Transcriber
 	Fake         *mcp.Fake
+	stateMu      sync.Mutex
 	state        map[int64]*dialog
 	limitPrompts map[int64]map[int64]limitPrompt
 	features     *featureRoutes
@@ -38,67 +41,22 @@ type dialog struct {
 }
 type limitPrompt struct{ order, version int }
 
-const updateDrainTimeout = 15 * time.Second
-
-func (r *Runtime) Run(stopping context.Context) {
-	r.RunWithShutdown(context.WithoutCancel(stopping), stopping)
+func (r *Runtime) dialogFor(chat int64) *dialog {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	return r.state[chat]
 }
-
-// RunWithShutdown drains the current update on a graceful stop. Cancellation
-// of ctx (for example after a lost database lock) aborts all processing.
-func (r *Runtime) RunWithShutdown(ctx, stopping context.Context) {
-	r.state = make(map[int64]*dialog)
-	polling, cancelPoll := context.WithCancel(ctx)
-	defer cancelPoll()
-	unlink := context.AfterFunc(stopping, cancelPoll)
-	defer unlink()
-	var offset, confirmed int64
-	backoff := time.Second
-	for polling.Err() == nil && stopping.Err() == nil {
-		updates, err := r.API.updates(polling, offset)
-		if err != nil {
-			if !waitTelegramRetry(polling, backoff, err) {
-				break
-			}
-			backoff = min(2*backoff, 5*time.Second)
-			continue
-		}
-		confirmed = offset
-		backoff = time.Second
-		for _, update := range updates {
-			if polling.Err() != nil || stopping.Err() != nil {
-				break
-			}
-			if !r.drainableUpdate(ctx, stopping, update) {
-				break
-			}
-			offset = max(offset, update.ID+1)
-		}
+func (r *Runtime) setDialog(chat int64, state *dialog) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if state == nil {
+		delete(r.state, chat)
+		return
 	}
-	if ctx.Err() == nil && offset != confirmed {
-		ack, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := r.API.acknowledge(ack, offset); err != nil {
-			slog.Warn("telegram_shutdown_ack_failed", "type", fmt.Sprintf("%T", err))
-		}
+	if r.state == nil {
+		r.state = make(map[int64]*dialog)
 	}
-}
-
-func (r *Runtime) drainableUpdate(ctx, stopping context.Context, update Update) bool {
-	handling, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stopDrain := context.AfterFunc(stopping, func() {
-		timer := time.NewTimer(updateDrainTimeout)
-		defer timer.Stop()
-		select {
-		case <-handling.Done():
-		case <-timer.C:
-			cancel()
-		}
-	})
-	defer stopDrain()
-	r.handle(handling, update)
-	return handling.Err() == nil
+	r.state[chat] = state
 }
 
 func (r *Runtime) handle(ctx context.Context, update Update) {
@@ -115,7 +73,7 @@ func (r *Runtime) handle(ctx context.Context, update Update) {
 			}
 			if handled || err != nil {
 				if err == nil && cb.Data != "" && r.features.session(cb.Message.Chat.ID).State() != "" {
-					delete(r.state, cb.Message.Chat.ID)
+					r.setDialog(cb.Message.Chat.ID, nil)
 				}
 				if err != nil {
 					_ = r.API.answer(ctx, cb.ID)
@@ -215,7 +173,7 @@ func (r *Runtime) long(ctx context.Context, chat int64, text string, markup any)
 }
 
 func (r *Runtime) message(ctx context.Context, m *Message) error {
-	state := r.state[m.Chat.ID]
+	state := r.dialogFor(m.Chat.ID)
 	if strings.HasPrefix(m.Text, "/") {
 		name, args, _ := strings.Cut(m.Text, " ")
 		name, target, _ := strings.Cut(name, "@")
@@ -237,7 +195,7 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 		if r.features != nil {
 			command := strings.TrimPrefix(name, "/")
 			if h := r.features.commands[command]; h != nil {
-				delete(r.state, m.Chat.ID)
+				r.setDialog(m.Chat.ID, nil)
 				defer r.features.prune(m.Chat.ID)
 				return h(ctx, m, args, r.features.session(m.Chat.ID))
 			}
@@ -250,7 +208,7 @@ func (r *Runtime) message(ctx context.Context, m *Message) error {
 		return nil
 	}
 	if m.ReplyTo != nil && m.Text != "" {
-		if binding, found := r.limitPrompts[m.Chat.ID][m.ReplyTo.ID]; found {
+		if binding, found := r.limitPromptFor(m.Chat.ID, m.ReplyTo.ID); found {
 			return r.customLimit(ctx, m, binding)
 		}
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 func (r *Runtime) start(ctx context.Context, m *Message, token string) error {
-	delete(r.state, m.Chat.ID)
+	r.setDialog(m.Chat.ID, nil)
 	if token == "" {
 		business, err := r.Orders.Business(ctx)
 		if err != nil {
@@ -132,6 +132,8 @@ func (r *Runtime) changeLimit(ctx context.Context, cb *Callback, verb string, or
 		if err != nil {
 			return err
 		}
+		r.stateMu.Lock()
+		defer r.stateMu.Unlock()
 		if r.limitPrompts == nil {
 			r.limitPrompts = make(map[int64]map[int64]limitPrompt)
 		}
@@ -170,7 +172,15 @@ func limitConfirmation(amount decimal.Decimal, unlimited bool) (string, string) 
 	price := money(amount)
 	return "Разрешаю оплату выполненных допработ с сохранённой карты в пределах " + price + ".", "Лимит " + price + " сохранён."
 }
+func (r *Runtime) limitPromptFor(chat, id int64) (limitPrompt, bool) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	binding, ok := r.limitPrompts[chat][id]
+	return binding, ok
+}
 func (r *Runtime) clearLimitPrompts(chat int64, order int) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
 	for id, binding := range r.limitPrompts[chat] {
 		if binding.order == order {
 			delete(r.limitPrompts[chat], id)

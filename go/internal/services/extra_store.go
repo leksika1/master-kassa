@@ -182,18 +182,31 @@ func (t ExtraTx) HasClientReply(ctx context.Context, actor int64, event string) 
 	err := t.Query.QueryRow(ctx, `select exists(select 1 from approvals where type='client_extra' and actor_tg_id=$1 and event_key=$2)`, actor, event).Scan(&found)
 	return found, err
 }
+func (s ExtraStore) HasAwaitingOffer(ctx context.Context, business, actor int64) (bool, error) {
+	var found bool
+	err := s.Orders.DB.QueryRow(ctx, `select exists(select 1 from approvals a join work_orders w on w.id=a.work_order_id
+  join clients c on c.id=w.client_id where w.business_id=$1 and w.status<>'closed'
+  and c.tg_id=$2 and a.type='extra_draft' and a.details->>'state'='awaiting')`, business, actor).Scan(&found)
+	return found, err
+}
+func (t ExtraTx) UncertainOffer(ctx context.Context, business, actor, order int64, target string) (*extrawork.Notification, error) {
+	return db.One(t.Query.QueryRow(ctx, `select n.work_order_id,n.recipient,n.key,n.kind,n.data from notifications n
+  join work_orders w on w.id=n.work_order_id where w.business_id=$1 and w.status<>'closed' and n.recipient=$2
+  and n.kind='extra_work' and n.work_order_id=$3 and n.delivery_uncertain_at is not null and n.data->>'offer'=$4
+  order by n.id desc limit 1`, business, actor, order, target), scanExtraNotification)
+}
 func (t ExtraTx) DeliveredOffer(ctx context.Context, business, actor, message int64) (*extrawork.Notification, error) {
 	return db.One(t.Query.QueryRow(ctx, `select n.work_order_id,n.recipient,n.key,n.kind,n.data from notifications n
   join work_orders w on w.id=n.work_order_id where w.business_id=$1 and w.status<>'closed' and n.recipient=$2
   and n.kind='extra_work' and n.delivered_at is not null and n.data->>'offer' is not null
-  and n.data->>'message_id'=$3::bigint::text order by n.id desc limit 1`, business, actor, message),
-		func(row db.Scanner) (extrawork.Notification, error) {
-			var n extrawork.Notification
-			var details db.Object
-			err := row.Scan(&n.OrderID, &n.Recipient, &n.Key, &n.Kind, &details)
-			n.Data = extrawork.Details(details)
-			return n, err
-		})
+  and n.data->>'message_id'=$3::bigint::text order by n.id desc limit 1`, business, actor, message), scanExtraNotification)
+}
+func scanExtraNotification(row db.Scanner) (extrawork.Notification, error) {
+	var n extrawork.Notification
+	var details db.Object
+	err := row.Scan(&n.OrderID, &n.Recipient, &n.Key, &n.Kind, &details)
+	n.Data = extrawork.Details(details)
+	return n, err
 }
 func (t ExtraTx) ClientLimit(ctx context.Context, order int64) (*extrawork.ClientLimit, error) {
 	l, err := db.GetLimit(ctx, t.Query, int(order))

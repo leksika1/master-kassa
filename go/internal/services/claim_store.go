@@ -35,6 +35,25 @@ func (s ClaimStore) ClientOrders(ctx context.Context, business, actor int64) ([]
 func (s ClaimStore) Transaction(ctx context.Context, work func(claims.Tx) error) error {
 	return s.DB.Tx(ctx, func(q pgx.Tx) error { return work(claimTx{ctx, q}) })
 }
+func (s ClaimStore) PendingInvestigations(ctx context.Context, business int64, expired time.Time) ([]claims.InvestigationRef, error) {
+	rows, err := s.DB.Query(ctx, `select a.work_order_id,a.id from approvals a join work_orders w on w.id=a.work_order_id
+  where w.business_id=$1 and a.type='client_claim' and a.created_at<=$2
+    and a.details->>'state'='review' and a.details->>'version'='1'
+    and not exists(select 1 from notifications n where n.work_order_id=a.work_order_id
+      and n.kind='claim_proposal' and n.data->>'claim_id'=a.id::text)
+  order by a.id limit 50`, business, expired)
+	return db.All(rows, err, func(row db.Scanner) (claims.InvestigationRef, error) {
+		var ref claims.InvestigationRef
+		err := row.Scan(&ref.OrderID, &ref.ID)
+		return ref, err
+	})
+}
+func (t claimTx) HasProposalCard(order, claim int64) (bool, error) {
+	var found bool
+	err := t.q.QueryRow(t.ctx, `select exists(select 1 from notifications where work_order_id=$1
+  and kind='claim_proposal' and data->>'claim_id'=$2::bigint::text)`, order, claim).Scan(&found)
+	return found, err
+}
 func (s ClaimStore) RefundCandidates(ctx context.Context, business int64, stale time.Time) ([]claims.RefundOp, error) {
 	rows, err := s.DB.Query(ctx, "select "+db.RefundColumns+` from refund_ops r where
   exists(select 1 from work_orders w where w.id=r.work_order_id and w.business_id=$1) and

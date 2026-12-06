@@ -117,7 +117,7 @@ func TestRouterTextToCheckout(t *testing.T) {
 	for _, mt := range []struct {
 		state   string
 		replyTo int64
-	}{{"", 0}, {"", 999}, {"ClaimInput:description", offer.id}} {
+	}{{"", 0}, {"ClaimInput:description", offer.id}} {
 		client.State = mt.state
 		handled, err := router.message(f.ctx, Message{Actor: clientTG, ChatID: clientTG, ID: 12, Text: "Да, давайте!", ReplyTo: mt.replyTo}, &client)
 		must(t, err)

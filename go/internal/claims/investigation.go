@@ -440,7 +440,7 @@ func (s *Service) investigate(parent context.Context, complaint string, tools *c
 	if s.llm == nil {
 		return nil, errInvestigationUnavailable
 	}
-	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+	ctx, cancel := context.WithTimeout(parent, investigationDeadline)
 	defer cancel()
 	messages := []ChatMessage{{Role: "system", Content: investigatePrompt}, {Role: "user", Content: complaint}}
 	callCount := 0

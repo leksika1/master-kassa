@@ -115,7 +115,7 @@ func run(ctx context.Context) error {
 	billing := &services.Billing{Orders: orders, Guard: guard}
 	poller := &worker.Poller{DB: store, Guard: guard, BusinessID: business, Interval: s.PollInterval, ReminderAfter: s.ReminderAfter}
 	delivery := &bot.Delivery{DB: store, API: api, BusinessID: business, Fake: fake != nil}
-	runner := &bot.Runtime{API: api, BotName: profile.Username, Orders: orders, Billing: billing, Poller: poller, Speech: speech, Fake: fake}
+	runner := &bot.Runtime{API: api, BotName: profile.Username, BotID: profile.ID, Updates: db.TelegramUpdates{DB: store, BotID: profile.ID}, Orders: orders, Billing: billing, Poller: poller, Speech: speech, Fake: fake}
 
 	if err := runner.RegisterFeatures(connect, s, chat); err != nil {
 		return err
@@ -127,14 +127,23 @@ func run(ctx context.Context) error {
 	var tasks sync.WaitGroup
 	tasks.Go(func() { poller.Run(workers) })
 	tasks.Go(func() { delivery.Run(workers) })
-	tasks.Go(func() { runner.RunWithShutdown(runCtx, ctx) })
-	err = db.WatchRuntimeLock(workers, locked)
-	cancelWorkers()
-	if ctx.Err() == nil {
-		abort()
+	pollDone, lockDone := make(chan error, 1), make(chan error, 1)
+	tasks.Go(func() { pollDone <- runner.RunWithShutdown(runCtx, ctx) })
+	tasks.Go(func() { lockDone <- db.WatchRuntimeLock(workers, locked) })
+	select {
+	case err = <-pollDone:
+		cancelWorkers()
+	case err = <-lockDone:
+		cancelWorkers()
+		if ctx.Err() == nil {
+			abort()
+		}
+		if pollErr := <-pollDone; ctx.Err() != nil {
+			err = pollErr
+		}
 	}
 	tasks.Wait()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return nil
 	}
 	return err

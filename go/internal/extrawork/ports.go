@@ -11,6 +11,7 @@ import (
 
 // Store scopes feature reads to the configured tenant. The caller supplies the tenant ID.
 type Store interface {
+	HasAwaitingOffer(ctx context.Context, businessID, actor int64) (bool, error)
 	// InTx mirrors sessions.begin(): read committed, commit on nil, roll back on error.
 	InTx(context.Context, func(Tx) error) error
 	// MasterOrders mirrors Orders.master_orders: at most 30 non-closed orders, newest ID first.
@@ -61,6 +62,7 @@ type Tx interface {
 	// DeliveredOffer mirrors ExtraWork.find_reply: a delivered extra_work notice with
 	// non-null data.offer, matching data.message_id and recipient, on a non-closed tenant order.
 	DeliveredOffer(ctx context.Context, businessID, actor, messageID int64) (*Notification, error)
+	UncertainOffer(ctx context.Context, businessID, actor, orderID int64, target string) (*Notification, error)
 	// ClientLimit loads client_limits by work_order_id, as in limit_balance and Billing.set_limit.
 	ClientLimit(ctx context.Context, orderID int64) (*ClientLimit, error)
 	// PutClientLimit upserts client_limits by work_order_id, as in Billing.set_limit.
