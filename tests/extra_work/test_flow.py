@@ -87,8 +87,8 @@ async def test_poller_recovers_only_extra_payment_that_was_not_sent(shop, monkey
 
 
 async def test_multiple_extra_charges_exact_boundary_and_final_bill(shop):
-    order = await shop.start("3100")
-    assert await remaining(shop, order) == Decimal(3100)
+    order = await shop.start("2700")
+    assert await remaining(shop, order) == Decimal(2700)
     draft, outcome = await shop.propose(order, "нормо-час")
     assert outcome == "approved"
     assert not await extra_payments(shop, order)
@@ -107,7 +107,7 @@ async def test_multiple_extra_charges_exact_boundary_and_final_bill(shop):
         await shop.extra.complete(order.id, over, shop.action())
     await shop.poller.tick()
     operations = await extra_payments(shop, order)
-    assert [op.amount for op in operations] == [Decimal(2400), Decimal(700)]
+    assert [op.amount for op in operations] == [Decimal(2000), Decimal(700)]
     assert len({op.approval_id for op in operations}) == 2
     for operation in operations:
         payment = shop.fake.payments[operation.payment_id]
@@ -122,7 +122,7 @@ async def test_multiple_extra_charges_exact_boundary_and_final_bill(shop):
     assert len([item for item in paid if item.data["purpose"] == Purpose.EXTRA]) == 2
     await shop.billing.finish_work(order.id, shop.action())
     final = await rows_for(shop, Notification, Notification.kind == "final_offer")
-    assert final[0].data["amount"] == "2400.00"
+    assert final[0].data["amount"] == "2000.00"
 
 
 async def test_voice_transcript_reuses_parser_and_folds_fractional_line(shop):
@@ -205,6 +205,46 @@ async def test_partial_reconfirmed_then_question_and_decline_are_auditable(shop)
     assert all(line.status == LineStatus.DECLINED for line in await rows_for(
         shop, EstimateLine, EstimateLine.kind == "extra",
     ))
+
+
+async def test_slide_four_left_lever_v2_still_requires_explicit_consent(shop):
+    order = await shop.start("3000")
+    draft, outcome = await shop.propose(order, "левый рычаг; рычаг правый")
+    assert outcome == "awaiting"
+    left, right = await rows_for(shop, EstimateLine, EstimateLine.kind == "extra")
+    assert [(line.code, line.total) for line in (left, right)] == [
+        ("ARM_FRONT_LEFT_WORK", Decimal("4900")), ("ARM_FRONT_RIGHT_WORK", Decimal("4900")),
+    ]
+    shop.llm.responses.append({"label": "partial", "confidence": 0.99,
+                               "selection": [{"line_id": left.id, "quantity": 1}]})
+    assert await shop.extra.reply(
+        order.id, draft, 1, shop.action(CLIENT, "а можно только левый?"), reply_to=100,
+    ) == "partial_preview"
+    [preview] = await rows_for(shop, Approval, Approval.type == ConsentType.CLIENT_EXTRA)
+    assert await shop.extra.confirm_selection(order.id, preview.id, shop.action(CLIENT)) == "partial"
+
+    original, revised = await rows_for(shop, Approval, Approval.type == DRAFT)
+    assert original.details["state"] == "revised"
+    assert revised.details["parent"] == draft
+    assert revised.amount == Decimal("4900") > await remaining(shop, order) == Decimal("3000")
+    [line] = await rows_for(shop, EstimateLine, EstimateLine.kind == "extra", EstimateLine.revision == revised.id)
+    assert (line.code, line.name, line.quantity, line.total) == (
+        left.code, "Замена рычага передней подвески, левый", Decimal(1), Decimal("4900"),
+    )
+    shop.llm.responses.append({"reason": "general"})
+    assert await shop.extra.confirm(order.id, revised.id, shop.action()) == "awaiting"
+    with pytest.raises(FlowError, match="Сначала согласуйте"):
+        await shop.extra.complete(order.id, revised.id, shop.action())
+    assert not await extra_payments(shop, order)
+
+    consent = shop.action(CLIENT, "Да, согласен")
+    assert await shop.extra.reply(order.id, revised.id, 1, consent, choice="yes") == "yes"
+    payment = await shop.extra.complete(order.id, revised.id, shop.action())
+    assert payment["status"] == "succeeded"
+    [operation] = await extra_payments(shop, order)
+    [evidence] = await rows_for(shop, Approval, Approval.id == operation.approval_id)
+    assert evidence.tg_message_id == consent.message_id
+    assert operation.amount == Decimal("4900") and operation.limit_consent_id is None
 
 
 async def test_partial_refusal_is_reported_on_moscow_day_of_confirmation(shop, monkeypatch):

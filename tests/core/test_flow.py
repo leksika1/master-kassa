@@ -8,12 +8,47 @@ from sqlalchemy import select
 
 from master_kassa.bot.notifications import Delivery
 from master_kassa.db.models import Approval, ClientLimit, Notification, PaymentOp, WorkOrder, now
+from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.states import Purpose
 from master_kassa.llm.parser import EstimateParser
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.services.orders import FlowError
 
 MASTER, CLIENT = 101, 202
+
+
+@pytest.mark.parametrize("with_llm", [True, False], ids=["structured", "offline"])
+async def test_slide_one_voice_estimate_v1(core_db, core_action, with_llm):
+    transcript = "колодосы передние, масло четыре литра, работа два часа"
+
+    class Chat:
+        async def complete(self, system, request, schema, **options):
+            assert json.loads(request)["transcript"] == transcript
+            return json.dumps({"items": [
+                {"code": "PAD_FRONT", "source_phrase": "колодосы передние", "confidence": 0.99},
+                {"code": "OIL_5W30", "source_phrase": "масло четыре литра", "confidence": 0.99},
+                {"code": "LABOR_HOUR", "source_phrase": "работа два часа", "confidence": 0.99},
+            ], "unmatched": []})
+
+    core = core_db
+    order = await core.orders.create(MASTER, "Клиент", "+79991234567", "Kia Rio")
+    await core.orders.bind(order.order_token, CLIENT)
+    await core.billing.accept_checkout(order.id, core_action(CLIENT, 1))
+    payment = await core.billing.diagnostics_ready(order.id, core_action(MASTER, 2))
+    core.fake.pay(payment["id"])
+    await core.poller.tick()
+    core.orders.parser = EstimateParser(Chat() if with_llm else None)
+
+    revision, lines, unmatched = await core.orders.propose_transcript(order.id, MASTER, transcript, now())
+
+    assert revision == 1
+    assert not unmatched
+    assert [(line.code, line.name, line.quantity, line.unit, line.unit_price, line.total) for line in lines] == [
+        ("PAD_FRONT", "Комплект тормозных колодок передней оси", 1, "комплект", 3400, 3400),
+        ("OIL_5W30", "Масло моторное 5W-30", 4, "л", 800, 3200),
+        ("LABOR_HOUR", "Слесарные работы, нормо-час", 2, "н/ч", 2000, 4000),
+    ]
+    assert total_amount(lines) == Decimal("10600.00")
 
 
 @pytest.mark.parametrize(("quantity", "confidence", "transcript"), [
@@ -50,7 +85,7 @@ async def test_estimate_requires_manual_quantity_after_unreliable_transcript(
     await core.orders.confirm(order.id, corrected, core_action(MASTER, 4))
     await core.orders.begin_work(order.id, MASTER)
     invoice = await core.billing.finish_work(order.id, core_action(MASTER, 5))
-    assert core.fake.invoices[invoice["id"]]["cart"][0]["price"]["value"] == "5175.00"
+    assert core.fake.invoices[invoice["id"]]["cart"][0]["price"]["value"] == "3600.00"
 
 
 async def test_old_unconfirmed_draft_is_checked_against_current_quantity_limits(core_db, core_action):
@@ -110,7 +145,7 @@ async def test_core_through_services_and_polling(core_db, core_action, outcome, 
         order.id, MASTER, [("OIL_5W30", Decimal("4.5")), ("ALIGNMENT", Decimal(1))],
         expected_revision=revision,
     )
-    assert lines[0].total == Decimal("5175")
+    assert lines[0].total == Decimal("3600")
     with pytest.raises(FlowError):
         await core.orders.confirm(order.id, revision, core_action(MASTER, 5))
     await core.orders.confirm(order.id, next_revision, core_action(MASTER, 6))
@@ -149,7 +184,7 @@ async def test_core_through_services_and_polling(core_db, core_action, outcome, 
 
     if final is not None:
         invoice = core.fake.invoices[final["id"]]
-        assert final["amount"]["value"] == "9075.00"
+        assert final["amount"]["value"] == "7500.00"
         assert len(invoice["cart"]) == 2 and invoice["receipt"]["items"][0]["quantity"] == 1
         assert "4,5 л" in invoice["receipt"]["items"][0]["description"]
         with caplog.at_level("INFO", logger="master_kassa.bot.notifications"):

@@ -242,7 +242,7 @@ async def test_pre_reservation_rejection_reopens_claim_for_new_consent(setup):
         assert old.valid_until and old.details["version"] == 1
         assert new.valid_until is None and new.details["version"] == 3
         assert refund.approval_id == new.id
-    assert result["amount"]["value"] == "5175.00"
+    assert result["amount"]["value"] == "3600.00"
     assert setup.provider.calls["create_refund"] == 1
 
 

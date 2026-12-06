@@ -1,5 +1,4 @@
 import json
-import re
 from decimal import Decimal
 from typing import Protocol
 
@@ -8,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from master_kassa.codifier.catalog import Catalog, normalize
 from master_kassa.domain.money import Quantity
 
-from .quantities import estimate_quantity
+from .quantities import CLAUSE, estimate_quantity, matches_offline
 
 ESTIMATE_CONFIDENCE = 0.8
 SYSTEM_PROMPT = (
@@ -106,7 +105,8 @@ class EstimateParser:
                 if not phrase or f" {phrase} " not in normalized_transcript:
                     raise ValueError("Source phrase missing from transcript")
                 try:
-                    quantity = estimate_quantity(transcript, item.source_phrase, allowed[item.code])
+                    context = item.source_phrase if self.client is None else transcript
+                    quantity = estimate_quantity(context, item.source_phrase, allowed[item.code])
                 except ValueError:
                     quantity = None
                 if (quantity is None or item.confidence < ESTIMATE_CONFIDENCE
@@ -130,16 +130,20 @@ class EstimateParser:
     def _offline(transcript: str, catalog: Catalog) -> EstimateSelection:
         items, unmatched = [], []
         index = catalog.synonyms
-        for part in re.split(r"[;\n]+", transcript):
+        codes = catalog.by_code
+        for part in CLAUSE.split(transcript):
             phrase = part.strip()
             if not phrase:
                 continue
-            match = re.fullmatch(r"(.+?)\s+[xх×]\s*(\d+(?:[.,]\d+)?)", phrase, re.IGNORECASE)
-            name = match[1] if match else phrase
-            code = index.get(normalize(name))
-            if code is None and name.upper() in catalog.by_code:
-                code = name.upper()
-            if code is None or catalog.by_code[code].diagnostics:
+            code = index.get(normalize(phrase))
+            if code is None and phrase.upper() in codes:
+                code = phrase.upper()
+            if code is None:
+                folded = phrase.casefold().replace("ё", "е")
+                candidates = [item.code for item in catalog.items if matches_offline(folded, item)]
+                if len(candidates) == 1:
+                    code = candidates[0]
+            if code is None or codes[code].diagnostics:
                 unmatched.append(phrase)
             else:
                 items.append(ItemSelection(code=code, source_phrase=phrase, confidence=1))
