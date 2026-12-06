@@ -1,11 +1,18 @@
 import asyncio
+import logging
+from io import BytesIO
 from pathlib import Path
+from time import perf_counter
 from typing import Protocol
 
 from openai import AsyncOpenAI, OpenAIError
 from pydantic import SecretStr
 
+from master_kassa.config import available_cpu_count
 from master_kassa.http import openai_http_client
+
+logger = logging.getLogger(__name__)
+LOCAL_FALLBACK = "Локальное распознавание недоступно. Проверьте модель или пришлите текст."
 
 
 class TranscriptionError(ValueError):
@@ -17,27 +24,66 @@ class SpeechToText(Protocol):
 
 
 class LocalWhisper:
-    def __init__(self, model: str = "large-v3-turbo", device: str = "cpu", compute_type: str = "default"):
+    def __init__(self, model: str = "large-v3-turbo", device: str = "cpu", compute_type: str = "int8", *,
+                 cpu_threads: int | None = None, timeout_seconds: float = 30):
         self.model_id, self.device, self.compute_type = model, device, compute_type
+        self.cpu_threads = available_cpu_count() if cpu_threads is None else cpu_threads
+        self.timeout_seconds = timeout_seconds
         self._model = None
-        self._lock = asyncio.Lock()
+        self._job: asyncio.Task[str | None] | None = None
 
-    def _transcribe(self, audio: Path) -> str:
+    def _load_model(self):
         from faster_whisper import WhisperModel
 
-        if self._model is None:
-            self._model = WhisperModel(self.model_id, device=self.device, compute_type=self.compute_type)
-        segments, _ = self._model.transcribe(str(audio), language="ru", vad_filter=True)
+        return WhisperModel(
+            self.model_id, device=self.device, compute_type=self.compute_type, cpu_threads=self.cpu_threads,
+        )
+
+    async def warm_up(self) -> None:
+        started = perf_counter()
+        try:
+            self._model = await asyncio.to_thread(self._load_model)
+        except Exception as exc:
+            logger.warning("stt_model_load_failed seconds=%.2f error_type=%s",
+                           perf_counter() - started, type(exc).__name__)
+        else:
+            logger.info("stt_model_loaded model=%s device=%s cpu_threads=%d seconds=%.2f",
+                        self.model_id, self.device, self.cpu_threads, perf_counter() - started)
+
+    def _recognize(self, audio: bytes) -> str:
+        segments, _ = self._model.transcribe(
+            BytesIO(audio), language="ru", vad_filter=True, beam_size=1, best_of=1,
+        )
         return " ".join(segment.text.strip() for segment in segments)
 
+    async def _transcribe(self, audio: bytes) -> str | None:
+        started = perf_counter()
+        try:
+            return await asyncio.to_thread(self._recognize, audio)
+        except Exception as exc:
+            logger.warning("stt_transcription_failed error_type=%s", type(exc).__name__)
+            return None
+        finally:
+            self._job = None
+            logger.info("stt_transcription_seconds=%.2f", perf_counter() - started)
+
     async def transcribe(self, audio: Path) -> str:
-        async with self._lock:
-            try:
-                return await asyncio.to_thread(self._transcribe, audio)
-            except Exception:
-                raise TranscriptionError(
-                    "Локальное распознавание недоступно. Проверьте модель или пришлите текст."
-                ) from None
+        if self._model is None or self._job is not None:
+            raise TranscriptionError(LOCAL_FALLBACK)
+        # The worker owns the audio after the request times out and removes its temporary file.
+        try:
+            payload = audio.read_bytes()
+        except OSError:
+            raise TranscriptionError(LOCAL_FALLBACK) from None
+        self._job = asyncio.create_task(self._transcribe(payload))
+        try:
+            transcript = await asyncio.wait_for(asyncio.shield(self._job), self.timeout_seconds)
+        except TimeoutError:
+            logger.warning("stt_transcription_timeout seconds=%.2f", self.timeout_seconds)
+            raise TranscriptionError(LOCAL_FALLBACK) from None
+        if not transcript:
+            raise TranscriptionError(LOCAL_FALLBACK)
+        return transcript
 
 
 class ApiTranscriber:

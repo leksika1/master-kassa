@@ -39,9 +39,13 @@ services:
   bot:
     <<: *app
     restart: unless-stopped
+    volumes:
+      - whisper_models:/var/cache/master-kassa/huggingface
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777"]
     depends_on:
       migrations:
         condition: service_completed_successfully
 
 volumes:
   postgres_data:
+  whisper_models:

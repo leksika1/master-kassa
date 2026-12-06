@@ -1,8 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import qrcode
 from aiogram import Bot, F, Router
@@ -15,7 +13,7 @@ from master_kassa.domain.estimate import total_amount
 from master_kassa.domain.states import OrderStatus
 from master_kassa.services.orders import FlowError, decode_contact
 
-from .common import action_of, send_long
+from .common import action_of, send_long, transcribe_voice
 from .keyboards import Action, button, keyboard
 from .texts import MANUAL_ESTIMATE, money, moneyless
 
@@ -166,12 +164,9 @@ async def text_estimate(message: Message, state: FSMContext, runtime):
 async def voice_estimate(message: Message, bot: Bot, state: FSMContext, runtime):
     started = datetime.now(UTC)
     order_id = (await state.get_data())["order_id"]
-    if message.voice.duration > 240 or (message.voice.file_size or 0) > 19_000_000:
-        raise FlowError("Пришлите запись до 4 минут или список работ текстом.")
-    with TemporaryDirectory(prefix="master-kassa-voice-") as folder:
-        file = Path(folder) / "work.ogg"
-        await bot.download(message.voice, destination=file)
-        transcript = await runtime.stt.transcribe(file)
+    transcript = await transcribe_voice(
+        bot, message.voice, runtime.stt, too_large="Пришлите запись до 4 минут или список работ текстом.",
+    )
     result = await runtime.orders.propose_transcript(order_id, message.from_user.id, transcript, started)
     await show_draft(message, order_id, *result)
 

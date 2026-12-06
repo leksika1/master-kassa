@@ -1,6 +1,3 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -13,7 +10,7 @@ from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
 from master_kassa.services.extra_work import ExtraWork, items_text
 from master_kassa.services.orders import FlowError
 
-from .common import action_of, message_action, send_long
+from .common import action_of, message_action, send_long, transcribe_voice
 from .keyboards import Action, button, keyboard
 from .notifications import render as extra_renderer
 from .texts import money
@@ -76,12 +73,9 @@ async def finding_text(message: Message, state: FSMContext, extra):
 
 
 async def finding_voice(message: Message, state: FSMContext, bot: Bot, runtime, extra):
-    if message.voice.duration > 240 or (message.voice.file_size or 0) > 19_000_000:
-        raise FlowError("Пришлите запись до 4 минут или опишите работы текстом.")
-    with TemporaryDirectory(prefix="master-kassa-extra-") as directory:
-        path = Path(directory) / "finding.ogg"
-        await bot.download(message.voice, destination=path)
-        transcript = await runtime.stt.transcribe(path)
+    transcript = await transcribe_voice(
+        bot, message.voice, runtime.stt, too_large="Пришлите запись до 4 минут или опишите работы текстом.",
+    )
     await show_proposal(message, state, extra, message_action(message, transcript))
 
 

@@ -157,7 +157,10 @@ async def main():
             )
             exit_stack.push_async_callback(stt.close)
         else:
-            stt = LocalWhisper(settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type)
+            stt = LocalWhisper(
+                settings.stt_model or "large-v3-turbo", settings.stt_device, settings.stt_compute_type,
+                cpu_threads=settings.stt_cpu_threads, timeout_seconds=settings.stt_timeout_seconds,
+            )
         bot = await exit_stack.enter_async_context(build_bot(settings))
         # Prove the bot is reachable before starting background work.
         profile = await bot.me()
@@ -167,6 +170,8 @@ async def main():
             settings, sessions, catalog, transport, chat, stt, bot, return_url=return_url,
         )
         tasks = start_runtime_tasks(settings, runtime, dp, delivery)
+        if isinstance(stt, LocalWhisper):
+            tasks.append(asyncio.create_task(stt.warm_up()))
         try:
             await dp.start_polling(bot, close_bot_session=False, allowed_updates=dp.resolve_used_update_types())
         finally:
