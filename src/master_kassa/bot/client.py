@@ -74,7 +74,10 @@ async def client_action(callback: CallbackQuery, callback_data: Action, state: F
         order, _ = await runtime.orders.client_order(session, order_id, actor)
         operation = await session.get(PaymentOp, int(argument)) if verb == "fake" else None
         on_card = verb in CARD_VERBS or (operation is not None and operation.purpose == Purpose.DIAGNOSTICS)
-        stale = on_card and not await card_callback_is_current(session, order_id, message, bot.id)
+        current = on_card and await card_callback_is_current(session, order_id, message, bot.id)
+        # A debtor reminder carries its own retry button outside the live card.
+        reminder_retry = verb == "retrylink" and on_card and not current
+        stale = on_card and not current and not reminder_retry
     if stale:
         text = UNLIMITED_UNAVAILABLE if retired_limit(verb, argument) else (
             "Карточка устарела. Используйте актуальную карточку заказа."
@@ -113,7 +116,7 @@ async def client_action(callback: CallbackQuery, callback_data: Action, state: F
         )
         if on_card:
             await runtime.delivery.refresh_card(order_id, actor)
-        else:
+        if not on_card or reminder_retry:
             await message.answer("Запрос принят.")
     await callback.answer(toast)
 
