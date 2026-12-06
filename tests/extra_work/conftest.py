@@ -8,7 +8,7 @@ import pytest
 
 from master_kassa.codifier import load_catalog
 from master_kassa.config import Settings
-from master_kassa.db.models import Base
+from master_kassa.db.models import Approval, Base, ClientLimit
 from master_kassa.db.session import connect
 from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
 from master_kassa.llm.parser import EstimateParser
@@ -54,7 +54,13 @@ class Shop:
         payment = await self.billing.accept_checkout(order.id, self.action(CLIENT, "Оплатить диагностику"))
         if limit is not None:
             await self.billing.set_limit(order.id, self.action(CLIENT, "Разрешаю оплату в пределах лимита"),
-                                         Decimal(limit), unlimited=unlimited)
+                                         Decimal(limit))
+            if unlimited:
+                async with self.sessions.begin() as session:
+                    legacy = await session.get(ClientLimit, order.id)
+                    grant = await session.get(Approval, legacy.consent_id)
+                    legacy.unlimited = True
+                    grant.details = {**grant.details, "unlimited": True}
         self.fake.pay(payment["id"], save_card=card)
         await self.poller.tick()
         revision, _, _ = await self.orders.propose(order.id, MASTER, [("LABOR_HOUR", Decimal(1))])

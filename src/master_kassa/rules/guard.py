@@ -363,7 +363,7 @@ class RulesGuard:
             not recorded(grant, order, at) or grant.type != ConsentType.CLIENT_LIMIT
             or grant.purpose != Purpose.EXTRA or consent.purpose != Purpose.EXTRA
             or grant.actor_tg_id != consent.actor_tg_id or limit.amount != grant.amount
-            or limit.unlimited != (grant.details.get("unlimited") is True)
+            or limit.unlimited or grant.details.get("unlimited") is True
             or consent.id == grant.id
             or consent.details.get("limit_consent_id") != grant.id
             or consent.details.get("master_approval_id") != command.master_approval_id
@@ -371,7 +371,7 @@ class RulesGuard:
         ):
             raise GuardViolation("limit")
         used = await limit_used(session, order.id, NON_CANCELED, exclude_master_id=command.master_approval_id)
-        if not limit.unlimited and command.amount > limit.amount - used:
+        if command.amount > limit.amount - used:
             raise GuardViolation("limit")
         return grant.id
 

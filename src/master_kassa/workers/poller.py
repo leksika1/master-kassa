@@ -250,7 +250,7 @@ class Poller:
         method.title = f"Карта *{last4}" if last4 else "Сохранённый способ оплаты"
 
     @staticmethod
-    async def _receipt_notices(session, order, client, operation, receipt):
+    async def _receipt_notices(session, order, client, operation, receipt, *, client_summary=None):
         key = str(operation.id)
         details = {"purpose": operation.purpose, "amount": str(operation.amount)}
         if operation.receipt_status == "succeeded":
@@ -259,7 +259,8 @@ class Poller:
                 {"description": item["description"], "quantity": item["quantity"], "price": item["amount"]["value"]}
                 for item in operation.receipt["items"]
             ]
-            await notify(session, order, client.tg_id, "paid_client", key, **details,
+            client_details = {"summary": client_summary} if client_summary is not None else {}
+            await notify(session, order, client.tg_id, "paid_client", key, **details, **client_details,
                          fiscal=receipt.get("fiscal_document_number"), items=items)
         elif operation.receipt_status == "canceled":
             await notify(session, order, order.master_tg_id, "receipt_failed", key, **details)

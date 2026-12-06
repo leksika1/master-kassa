@@ -20,7 +20,6 @@ def limit_keyboard(order_id: int, version: int = 0):
     return keyboard(
         [button(f"{amount:,} ₽".replace(",", " "), "lim", order_id, f"{version}.{amount}")
          for amount in (1000, 3000, 5000)],
-        [button("Своя сумма", "lim", order_id, f"{version}.custom"),
-         button("Без лимита", "lim", order_id, f"{version}.unlimited")],
-        [button("Только с согласованием", "lim", order_id, f"{version}.0")],
+        [button("Своя сумма", "lim", order_id, f"{version}.custom")],
+        [button("Спрашивать каждый раз", "lim", order_id, f"{version}.0")],
     )

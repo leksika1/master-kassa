@@ -9,20 +9,20 @@ from sqlalchemy import select
 from master_kassa.db.models import Business, Client, Notification, PaymentOp, WorkOrder, now, utc
 from master_kassa.db.repositories import REFUND_NOTICES, notice_role
 from master_kassa.domain.states import OperationStatus, Purpose
-from master_kassa.services.claims import claim_resolution_text
+from master_kassa.services.claims import claim_client_label, claim_resolution_text
 from master_kassa.services.extra_work import NOTICE
 
 from .claims import proposal_card, visit_button
 from .keyboards import button, keyboard, limit_keyboard
 from .session import REJECTED_REQUEST_ERRORS
-from .texts import ACCEPT_CHECKOUT, START_CONSENT, money
+from .texts import ACCEPT_CHECKOUT, LIMIT_INSTRUCTIONS, START_CONSENT, final_work_text, money
 
 logger = logging.getLogger(__name__)
 PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы"}
 RETRY_DELAY = timedelta(minutes=2)
 
 
-def _claim_card_parts(text: str):
+def _long_message_parts(text: str):
     # Each Unicode character needs at most two UTF-16 code units.
     limit = 2000
     while len(text) > limit:
@@ -35,8 +35,8 @@ def _claim_card_parts(text: str):
 
 
 def _message_parts(event, text):
-    if event.kind == "claim_proposal":
-        yield from _claim_card_parts(text)
+    if event.kind == "claim_proposal" or event.kind == "paid_client" and event.data.get("summary"):
+        yield from _long_message_parts(text)
         return
     if event.kind == "paid_client":
         for row in event.data["items"]:
@@ -61,15 +61,19 @@ def render_notice(order, kind, data, fake):
         buttons = [[button(label, verb, order, arg)] for label, verb, arg in data["buttons"]]
         text, markup = data["text"], keyboard(*buttons) if buttons else None
     elif kind in {"checkout", "reminder"}:
-        text = ("Ссылка на оплату ещё действует" if kind == "reminder" else
-                f"К оплате за {subject} {price}")
+        if kind == "reminder":
+            text = "Ссылка на оплату ещё действует"
+        elif data["purpose"] == Purpose.FINAL:
+            text = final_work_text(data["amount"], data.get("items", []))
+        else:
+            text = f"К оплате за {subject} {price}"
         if fake:
             text += "\nДемонстрационный платёж."
             markup = keyboard([button("Оплатить в демо", "fake", order, str(data["operation_id"]))])
         else:
             text += f"\n{data['url']}"
         if kind == "checkout" and data["purpose"] == Purpose.DIAGNOSTICS:
-            text += "\nЛимит ниже разрешает оплату выполненных допработ с сохранённой карты."
+            text += "\n" + LIMIT_INSTRUCTIONS
             limits = limit_keyboard(order, data.get("limit_version", 0))
             markup = keyboard(*(markup.inline_keyboard if markup else []), *limits.inline_keyboard)
     elif kind == "diagnostics_offer":
@@ -81,7 +85,7 @@ def render_notice(order, kind, data, fake):
         paid = [f"{label} — {money(data[key])}" for key, label in (
             ("diagnostics_paid", "диагностика"), ("extra_paid", "допработы"),
         ) if Decimal(data.get(key, "0")) > 0]
-        text = f"К оплате за основной ремонт — {price}."
+        text = final_work_text(data["amount"], data.get("items", []))
         if paid:
             text += "\nУже оплачено: " + ", ".join(paid) + "."
         controls = []
@@ -115,9 +119,11 @@ def render_notice(order, kind, data, fake):
         elif data["purpose"] == Purpose.FINAL:
             markup = keyboard([button("Закрыть заказ", "close", order)])
     elif kind == "paid_client":
-        text = f"Оплачено {price} ({subject}). Чек зарегистрирован."
-        if data.get("fiscal"):
-            text += f" Фискальный документ №{data['fiscal']}."
+        text = data.get("summary")
+        if text is None:
+            text = f"Оплачено {price} ({subject}). Чек зарегистрирован."
+            if data.get("fiscal"):
+                text += f" Фискальный документ №{data['fiscal']}."
     elif kind == "receipt_failed":
         text = f"Оплата подтверждена ({subject}, {price}). ЮKassa сообщила об ошибке регистрации чека."
     elif kind == "receipt_failed_client":
@@ -140,6 +146,7 @@ def render_notice(order, kind, data, fake):
         text = f"Претензия №{data['claim_id']}. {claim_resolution_text(order, decision)}"
         if decision == "redo_without_refund":
             markup = keyboard([visit_button(data["claim_id"], master=False)])
+        return text, markup
     elif kind in {"claim_redo_master", "claim_visit_request"}:
         text = (f"По претензии №{data['claim_id']} согласован повторный осмотр."
                 if kind == "claim_redo_master" else "Клиент просит согласовать время повторного осмотра.")
@@ -216,6 +223,9 @@ class Delivery:
                         event.delivered_at = now()
                         continue
                 try:
+                    if event.kind == "claim_proposal" and "client_label" not in event.data:
+                        client = await session.get(Client, order.client_id)
+                        event.data = {**event.data, "client_label": claim_client_label(client, client_tg_id)}
                     text, markup = self.renderer(event, self.fake)
                     parts = list(_message_parts(event, text))
                     part = parts[event.delivered_parts]

@@ -101,41 +101,34 @@ async def client_action(callback: CallbackQuery, callback_data: Action, state: F
 async def change_limit(callback, state, runtime, verb, order_id, argument):
     message, actor = callback.message, callback.from_user.id
     version, separator, value = argument.partition(".")
+    if value == "unlimited" or argument == "unlimited":
+        await show_limit(message, runtime, order_id, actor, "Вариант «Без лимита» больше недоступен. Выберите лимит.")
+        return
     if not separator or not version.isascii() or not version.isdigit():
         await show_limit(message, runtime, order_id, actor, "Эти кнопки устарели. Выберите лимит заново.")
         return
     expected_version = int(version)
-    if verb == "lim" and value in {"custom", "unlimited"}:
+    if verb == "lim" and value == "custom":
         if await runtime.billing.limit_version(order_id, actor) != expected_version:
             await show_limit(message, runtime, order_id, actor, "Эти кнопки устарели. Выберите лимит заново.")
-        elif value == "custom":
+        else:
             prompt = await message.answer("Ответьте на это сообщение: введите лимит в рублях, например 2500 или 2500,50.",
                                           reply_markup=ForceReply())
             prompts = (await state.get_data()).get("limit_prompts", {})
             prompts[str(prompt.message_id)] = {"order_id": order_id, "version": expected_version}
             await state.update_data(limit_prompts=prompts)
-        else:
-            await message.answer(
-                "Разрешить списывать с сохранённой карты за выполненные допработы без ограничения суммы?",
-                reply_markup=keyboard([button("Да, без лимита", "limitok", order_id, f"{version}.unlimited")]),
-            )
         return
-    unlimited = verb == "limitok" and value == "unlimited"
-    if not unlimited and (verb != "lim" or value not in {"0", "1000", "3000", "5000"}):
+    if verb != "lim" or value not in {"0", "1000", "3000", "5000"}:
         raise FlowError("Выберите лимит с помощью кнопок.")
-    amount = Decimal(0 if unlimited else value)
-    if unlimited:
-        text = "Разрешаю оплату выполненных допработ с сохранённой карты без ограничения суммы."
-        reply = "Согласие на допработы без ограничения суммы сохранено."
-    elif amount:
+    amount = Decimal(value)
+    if amount:
         text = f"Разрешаю оплату выполненных допработ с сохранённой карты в пределах {money(amount)}."
         reply = f"Лимит {money(amount)} сохранён."
     else:
         text = "Допработы только после отдельного согласования."
         reply = "Для допработ потребуется отдельное согласование."
     try:
-        await runtime.billing.set_limit(order_id, action_of(callback, text), amount, unlimited=unlimited,
-                                        expected_version=expected_version)
+        await runtime.billing.set_limit(order_id, action_of(callback, text), amount, expected_version=expected_version)
     except LimitOutdated as exc:
         await show_limit(message, runtime, order_id, actor, str(exc))
         return

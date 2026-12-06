@@ -10,6 +10,9 @@ async def test_client_chooses_invoice_and_receives_receipt(bot):
     order, working, _ = await in_progress(bot, save_card=True, two_lines=True)
     offer = await finish(bot, order, working)
     assert "К оплате за основной ремонт — 2 320 ₽" in offer["text"]
+    assert "Работы готовы" in offer["text"]
+    assert "Замена масла в двигателе × 1 = 1 600 ₽" in offer["text"]
+    assert "Фильтр масляный × 1 = 720 ₽" in offer["text"]
     assert len(bot.mcp.writes) == 1
     call = await invoice(bot, order, offer, amount="2320.00")
     _, paid, receipt = await settle(bot, call, purpose="ремонт")
@@ -23,7 +26,10 @@ async def test_client_without_saved_card_receives_invoice_under_standing_consent
     await click(bot, MASTER, "Работы готовы", working, contains="Работы завершены")
     call = await bot.mcp.wait_call("create_invoice")
     check_receipt(call, "1600.00", email="customer-e2e@example.invalid")
-    await bot.tg.wait_message(order.client, contains=call.result["url"], after=after)
+    card = await bot.tg.wait_message(order.client, contains=call.result["url"], after=after)
+    assert "Работы готовы" in card["text"]
+    assert "Замена масла в двигателе × 1 = 1 600 ₽" in card["text"]
+    assert "К оплате за основной ремонт — 1 600 ₽" in card["text"]
     await settle(bot, call, purpose="ремонт")
     assert [row.name for row in bot.mcp.writes] == ["create_payment", "create_invoice"]
 

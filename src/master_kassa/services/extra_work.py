@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
-from master_kassa.bot.texts import money, moneyless
+from master_kassa.bot.texts import extra_offer_text, money, moneyless
 from master_kassa.db.models import (
     Approval, AuditLog, Client, ClientLimit, EstimateLine, Notification, PaymentOp, WorkOrder, now,
 )
@@ -24,15 +24,18 @@ from .orders import FlowError
 DRAFT = "extra_draft"
 ANSWER = "extra_answer"
 NOTICE = "extra_work"
+MASTER_NOTE_FIELDS = {
+    "причина": "reason", "срок": "duration", "если отложить": "if_deferred", "если не делать": "if_deferred",
+}
 
 
 @dataclass(frozen=True)
 class LimitBalance:
     grant: Approval | None
-    available: Decimal | None
+    available: Decimal
 
     def covers(self, amount: Decimal) -> bool:
-        return self.grant is not None and (self.available is None or amount <= self.available)
+        return self.grant is not None and amount <= self.available
 
 
 async def limit_balance(session, order, client) -> LimitBalance:
@@ -41,10 +44,8 @@ async def limit_balance(session, order, client) -> LimitBalance:
     if (order.status == OrderStatus.CLOSED or not recorded(grant, order, now())
             or grant.type != ConsentType.CLIENT_LIMIT or grant.purpose != Purpose.EXTRA
             or grant.actor_tg_id != client.tg_id or grant.amount != limit.amount
-            or limit.unlimited != (grant.details.get("unlimited") is True)):
+            or limit.unlimited or grant.details.get("unlimited") is True):
         return LimitBalance(None, Decimal("0.00"))
-    if limit.unlimited:
-        return LimitBalance(grant, None)
     committed = await limit_used(session, order.id, NON_CANCELED)
     return LimitBalance(grant, max(Decimal("0.00"), limit.amount - committed))
 
@@ -60,6 +61,18 @@ def status(draft, state, **details):
 def items_text(lines) -> str:
     return "\n".join(f"{line.name} · {moneyless(line.quantity)} {line.unit} · {money(line.total)}"
                      for line in lines)
+
+
+def _finding_and_notes(text):
+    finding, notes = [], {}
+    for line in text.splitlines():
+        label, separator, value = line.partition(":")
+        field = MASTER_NOTE_FIELDS.get(label.strip().casefold())
+        if field and separator:
+            notes[field] = value.strip()
+        else:
+            finding.append(line)
+    return "\n".join(finding), notes
 
 
 async def tell(session, order, recipient, key, text, *, buttons=(), offer=None):
@@ -81,7 +94,8 @@ class ExtraWork:
             self._open(order)
             if order.status != OrderStatus.IN_PROGRESS:
                 raise FlowError("Допработы можно предложить после начала ремонта.")
-        parsed = await self.orders.parser.parse(action.text, self.orders.catalog)
+        finding, notes = _finding_and_notes(action.text)
+        parsed = await self.orders.parser.parse(finding, self.orders.catalog)
         unmatched = parsed.unmatched
         if unmatched or not parsed.items:
             return None, [], unmatched
@@ -106,7 +120,7 @@ class ExtraWork:
                     for row in await self._rows(session, order, obsolete):
                         row.status = LineStatus.DECLINED
                     audit(session, order, "draft_superseded")
-                draft = await self._save_draft(session, order, action, lines, action.text)
+                draft = await self._save_draft(session, order, action, lines, finding, master_notes=notes)
             else:
                 lines = [snapshot(row) for row in await self._rows(session, order, draft)]
             return draft.id, lines, []
@@ -157,8 +171,9 @@ class ExtraWork:
             method = await Billing._method(session, client.id)
         generated = None
         if draft.details.get("parent") or method is None or not balance.covers(draft.amount):
+            finding = draft.details.get("master_notes", {}).get("reason") or draft.details["finding"]
             with self.orders.expensive.admit(action.actor):
-                generated = await self.writer.write(draft.details["finding"], lines, draft.amount, balance.available)
+                generated = await self.writer.write(finding, lines, draft.amount, balance.available)
 
         async with self.sessions.begin() as session:
             order = await self.orders.master_order(session, order_id, action.actor)
@@ -193,11 +208,10 @@ class ExtraWork:
                 session.add(approval)
                 await session.flush()
                 self._accept(draft, rows, approval, "card")
-                remaining = ("без ограничения суммы" if balance.available is None else
-                             f"остаток {money(balance.available - draft.amount)}")
+                remaining = money(balance.available - draft.amount)
                 await tell(session, order, client.tg_id, f"limit:{draft.id}",
                            f"Мастер обнаружил дополнительные работы. Делаем за {money(draft.amount)} "
-                           f"в рамках вашего лимита ({remaining}).\n{items_text(lines)}")
+                           f"в рамках вашего лимита (остаток {remaining}).\n{items_text(lines)}")
                 await self._ready(session, order, draft)
                 audit(session, order, "covered_by_limit")
             else:
@@ -223,9 +237,10 @@ class ExtraWork:
                card=card_key(method) if method else None, last4=method.last4 if method else None)
         explanation = generated or EXPLANATIONS["general"]
         target = f"{draft.id}.{version}"
+        notes = {} if draft.details.get("done") else draft.details.get("master_notes", {})
         await tell(session, order, client.tg_id, f"offer:{target}",
-                   f"{explanation}\n\n{items_text(snapshot(row) for row in rows)}\n\n"
-                   f"{self._terms(draft)}\nСогласны? Ответьте на это сообщение или нажмите кнопку.",
+                   extra_offer_text(explanation, items_text(snapshot(row) for row in rows), self._terms(draft),
+                                    duration=notes.get("duration", ""), if_deferred=notes.get("if_deferred", "")),
                    buttons=self.offer_buttons(target), offer=target)
         audit(session, order, "explanation_selected" if generated else "explanation_template")
         audit(session, order, f"consent_requested_{mode}")
@@ -446,7 +461,7 @@ class ExtraWork:
             row.status = LineStatus.DECLINED
         revised = await self._save_draft(
             session, order, self._source_action(evidence, f"partial:{evidence.id}"), lines,
-            draft.details["finding"], parent=draft.id,
+            draft.details["finding"], parent=draft.id, master_notes=draft.details.get("master_notes", {}),
         )
         await tell(session, order, order.master_tg_id, f"partial:{revised.id}",
                    f"Клиент подтвердил новый состав допработ. Проверьте обновлённую смету "

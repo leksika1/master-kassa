@@ -251,6 +251,8 @@ async def test_stale_limit_button_and_unlimited_confirmation_cannot_restore_cons
     await core.billing.set_limit(order.id, core_action(CLIENT, 2), Decimal(5000), expected_version=0)
     version = await core.billing.limit_version(order.id, CLIENT)
     old_keyboard = limit_keyboard(order.id, version)
+    labels = [item.text for row in old_keyboard.inline_keyboard for item in row]
+    assert labels == ["1 000 ₽", "3 000 ₽", "5 000 ₽", "Своя сумма", "Спрашивать каждый раз"]
     old_amount = Action.unpack(old_keyboard.inline_keyboard[0][-1].callback_data)
     withdrawal = core_action(CLIENT, 3)
     await core.billing.set_limit(order.id, withdrawal, Decimal(0), expected_version=version)
@@ -260,19 +262,25 @@ async def test_stale_limit_button_and_unlimited_confirmation_cannot_restore_cons
 
     replies = []
     async def answer(text, **kwargs):
-        replies.append(text)
+        replies.append((text, kwargs["reply_markup"]))
     async def clear():
         return None
     state = SimpleNamespace(clear=clear)
     runtime = SimpleNamespace(billing=core.billing)
-    for index, (verb, arg) in enumerate([(old_amount.verb, old_amount.arg), ("limitok", f"{version}.unlimited"),
-                                        ("lim", "5000")], start=5):
+    current_version = await core.billing.limit_version(order.id, CLIENT)
+    for index, (verb, arg) in enumerate([
+        (old_amount.verb, old_amount.arg), ("lim", "5000"),
+        ("lim", f"{current_version}.unlimited"), ("limitok", f"{current_version}.unlimited"),
+        ("lim", f"{version}.unlimited"), ("limitok", f"{version}.unlimited"),
+    ], start=5):
         callback = SimpleNamespace(
             id=f"old:{index}", from_user=SimpleNamespace(id=CLIENT),
             message=SimpleNamespace(answer=answer, message_id=index),
         )
         await change_limit(callback, state, runtime, verb, order.id, arg)
-    assert all("устарел" in reply or "изменились" in reply for reply in replies)
+    assert all("устарел" in reply or "изменились" in reply for reply, _ in replies[:2])
+    assert all("больше недоступен" in reply for reply, _ in replies[2:])
+    assert all(markup == limit_keyboard(order.id, current_version) for _, markup in replies)
     async with core.sessions() as session:
         updated = await session.get(ClientLimit, order.id)
         assert updated.amount == 0 and updated.unlimited is False

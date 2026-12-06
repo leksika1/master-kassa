@@ -36,12 +36,16 @@ PAYMENT_PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL
 def claim_resolution_text(order_id, decision):
     prefix = f"По заказу №{order_id} "
     if decision == "redo_without_refund":
-        return prefix + "согласован повторный осмотр. Запросите время у мастера."
+        return f"Согласовали бесплатную переделку по заказу №{order_id}. Запросите время визита у мастера."
     if decision == "reject":
         return prefix + "владелец отклонил претензию. За подробностями обратитесь в сервис."
     if decision == "proposal_rejected":
         return prefix + "владелец отклонил предложенное решение. Уточните дальнейшие действия в сервисе."
     return prefix + "владелец рассмотрел претензию. За подробностями обратитесь в сервис."
+
+
+def claim_client_label(client, actor):
+    return " ".join(client.name.split()) or f"Telegram ID {actor}"
 
 
 def payment_label(payment):
@@ -194,10 +198,12 @@ class Claims:
     async def _owner_cards(session, order, business, claim):
         details = claim.details
         payment = await session.get(PaymentOp, details["payment_ref"]) if details.get("payment_ref") else None
+        client = await session.get(Client, order.client_id)
         for owner in set(business.owner_tg_ids):
             await notify(session, order, owner, "claim_proposal",
                          f"{claim.id}:{claim.details['version']}:{owner}", claim_id=claim.id,
-                         complaint=claim.raw_text[:700], payment_label=payment_label(payment) if payment else None,
+                         client_label=claim_client_label(client, claim.actor_tg_id), complaint=claim.raw_text[:700],
+                         payment_label=payment_label(payment) if payment else None,
                          **details)
 
     async def _owner_claim(self, session, claim_id, actor, version):

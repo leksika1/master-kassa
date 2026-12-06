@@ -7,10 +7,10 @@ from .support import CLIENT, MASTER
 pytestmark = pytest.mark.e2e
 
 
-async def propose(bot, working, *, code="FILTER_OIL", phrase="масляный фильтр", quantity=1, covered=False):
+async def propose(bot, working, *, code="FILTER_OIL", phrase="масляный фильтр", quantity=1, covered=False, notes=""):
     await click(bot, MASTER, EXTRA, working, contains="Опишите голосом или текстом")
     bot.llm.estimate(phrase, (code, quantity, phrase))
-    proposal = await say(bot, MASTER, phrase, button="Подтвердить смету")
+    proposal = await say(bot, MASTER, f"{phrase}\n{notes}" if notes else phrase, button="Подтвердить смету")
     if not covered:
         bot.llm.expect({"reason": "general"})
     after = marker(bot)
@@ -20,7 +20,7 @@ async def propose(bot, working, *, code="FILTER_OIL", phrase="масляный �
 
 async def test_limit_covers_completed_work_then_requires_separate_approval(bot):
     order, working, original = await in_progress(bot, save_card=True, limit="1 000 ₽")
-    after = await propose(bot, working, covered=True)
+    after = await propose(bot, working, covered=True, notes="Причина: Старый фильтр забит.")
     notice = await bot.tg.wait_message(CLIENT, contains="в рамках вашего лимита", after=after)
     assert "720 ₽" in notice["text"]
     ready = await bot.tg.wait_message(MASTER, button="Допработы выполнены", after=after)
@@ -30,10 +30,15 @@ async def test_limit_covers_completed_work_then_requires_separate_approval(bot):
     first = bot.mcp.writes[-1]
     check_receipt(first, "720.00")
     assert first.arguments["payment_method_id"] == f"card-{original.result['id']}"
-    await bot.tg.wait_message(CLIENT, contains="(допработы). Чек зарегистрирован", after=after)
+    paid = await bot.tg.wait_message(CLIENT, contains="Списали 720 ₽", after=after)
+    assert all(part in paid["text"] for part in (
+        "Фильтр масляный", "Старый фильтр забит", "Остаток лимита 280 ₽", "Чек зарегистрирован",
+    ))
 
-    after = await propose(bot, working, code="COOLANT", phrase="антифриз")
+    after = await propose(bot, working, code="COOLANT", phrase="антифриз",
+                          notes="Срок: 30 минут\nЕсли отложить: двигатель может перегреться")
     consent = await bot.tg.wait_message(CLIENT, contains="700 ₽", button="Согласен", after=after)
+    assert "Займёт 30 минут" in consent["text"] and "двигатель может перегреться" in consent["text"]
     assert len(bot.mcp.writes) == 2
     after = marker(bot)
     await click(bot, CLIENT, "Согласен", consent, contains="Согласие сохранено")

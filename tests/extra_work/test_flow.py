@@ -429,10 +429,14 @@ async def test_guard_denies_missing_wrong_expired_and_duplicate_consent(shop, sc
     assert shop.fake.calls["create_payment"] == 2
 
 
-async def test_closed_order_and_unlimited_limit(shop):
+async def test_legacy_unlimited_limit_requests_explicit_consent_before_work(shop):
     order = await shop.start("0", unlimited=True)
     draft, outcome = await shop.propose(order, "помпа")
-    assert outcome == "approved" and await remaining(shop, order) is None
+    assert outcome == "awaiting" and await remaining(shop, order) == 0
+    with pytest.raises(FlowError, match="Сначала согласуйте"):
+        await shop.extra.complete(order.id, draft, shop.action())
+    assert not await extra_payments(shop, order)
+    await shop.extra.reply(order.id, draft, 1, shop.action(CLIENT, "Да"), choice="yes")
     await shop.extra.complete(order.id, draft, shop.action())
     await shop.poller.tick()
     async with shop.sessions.begin() as session:
@@ -442,6 +446,57 @@ async def test_closed_order_and_unlimited_limit(shop):
     assert await remaining(shop, order) == 0
     with pytest.raises(FlowError, match="закрыт"):
         await shop.extra.complete(order.id, draft, shop.action())
+
+
+@pytest.mark.parametrize(("receipt_status", "receipt_text"), [
+    ("succeeded", "Чек зарегистрирован"),
+    ("pending", "Чек регистрируется"),
+    ("canceled", "Ошибка регистрации чека"),
+])
+async def test_limit_charge_reports_reason_amount_balance_and_receipt(shop, receipt_status, receipt_text):
+    order = await shop.start("1500")
+    draft, outcome = await shop.propose(order, "антифриз x 1\nПричина: Уровень охлаждающей жидкости ниже нормы.")
+    assert outcome == "approved"
+    reserved, outcome = await shop.propose(order)
+    assert reserved != draft and outcome == "approved"
+    payment = await shop.extra.complete(order.id, draft, shop.action())
+    receipt = next(row for row in shop.fake.receipts.values() if row["payment_id"] == payment["id"])
+    receipt["status"] = receipt_status
+    await shop.poller.tick()
+    await shop.poller.tick()
+
+    async def client_messages():
+        notices = await rows_for(shop, Notification, Notification.recipient == CLIENT)
+        return [extra_renderer(notice, True)[0] for notice in notices]
+
+    messages = [message for message in await client_messages() if "Списали 700 ₽" in message]
+    assert len(messages) == 1
+    assert all(part in messages[0] for part in (
+        "Антифриз", "Уровень охлаждающей жидкости ниже нормы", "Остаток лимита 100 ₽", receipt_text,
+    ))
+    assert ("Фискальный документ" in messages[0]) is (receipt_status == "succeeded")
+    if receipt_status == "pending":
+        receipt["status"] = "succeeded"
+        await shop.poller.tick()
+        messages = await client_messages()
+        assert sum("Списали 700 ₽" in message for message in messages) == 1
+        assert sum("Чек зарегистрирован" in message and "допработы" in message for message in messages) == 1
+
+
+@pytest.mark.parametrize("details", [False, True])
+async def test_over_limit_offer_uses_only_supplied_duration_and_consequence(shop, details):
+    order = await shop.start("0")
+    finding = "антифриз x 1"
+    if details:
+        finding += "\nПричина: Течь патрубка\nСрок: около 30 минут\nЕсли отложить: двигатель может перегреться"
+    _, outcome = await shop.propose(order, finding)
+    assert outcome == "awaiting"
+    assert shop.llm.requests[-1][1]["finding"] == ("Течь патрубка" if details else finding)
+    [offer] = await rows_for(shop, Notification, Notification.kind == NOTICE, Notification.recipient == CLIENT)
+    text = offer.data["text"]
+    assert ("Займёт около 30 минут" in text) is details
+    assert ("Если отложить: двигатель может перегреться" in text) is details
+    assert "700 ₽" in text and "Ответьте на это сообщение" in text
 
 
 async def test_bot_delivery_records_reply_target_and_buttons(shop):
@@ -552,9 +607,8 @@ async def test_pending_and_canceled_receipt_reported_without_second_charge(shop)
     notices = await rows_for(shop, Notification, Notification.kind == NOTICE, Notification.recipient == CLIENT)
     receipt_notices = [notice.data["text"] for notice in notices if ":extra-receipt:" in notice.key]
     assert len(receipt_notices) == 2
-    assert "Проверяем регистрацию чека" in receipt_notices[0]
-    assert "ошибке регистрации чека" in receipt_notices[1]
-    assert all("Антифриз" in text for text in receipt_notices)
+    assert all(part in receipt_notices[0] for part in ("Чек регистрируется", "Антифриз", "Списали 700 ₽"))
+    assert "ошибке регистрации чека" in receipt_notices[1] and "Антифриз" in receipt_notices[1]
     assert shop.fake.calls["create_payment"] == 2
 
 

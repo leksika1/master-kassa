@@ -44,12 +44,14 @@ def _button(text, verb, ref, version, value=0):
 
 
 def proposal_card(data):
-    text = [
-        f"Претензия №{data['claim_id']}",
-        f"Клиент: {data['complaint']}",
+    text = [f"Претензия №{data['claim_id']}"]
+    if data.get("client_label"):
+        text.append(f"Клиент: {data['client_label']}")
+    text.extend([
+        f"Обращение: {data['complaint']}",
         f"Предложение: {DECISIONS[data['decision']]}",
         data["owner_text"],
-    ]
+    ])
     if data.get("payment_label"):
         text.append(f"Платёж {data['payment_label']}")
     coverage = data.get("line_warranties")

@@ -3,8 +3,8 @@ from datetime import timedelta
 
 from sqlalchemy import or_, select
 
-from master_kassa.bot.texts import money
-from master_kassa.db.models import Approval, PaymentOp, WorkOrder, now
+from master_kassa.bot.texts import extra_charge_text, money
+from master_kassa.db.models import Approval, Notification, PaymentOp, WorkOrder, now
 from master_kassa.db.repositories import approval_for_event, notify, snapshot
 from master_kassa.domain.states import ConsentType, OperationStatus, OrderStatus, Purpose
 from master_kassa.rules.errors import GuardViolation
@@ -12,7 +12,7 @@ from master_kassa.rules.extra_limit import RESERVATION_PREFIX
 from master_kassa.rules.guard import RulesGuard
 from master_kassa.workers.poller import Poller
 
-from .extra_work import DRAFT, audit, items_text, status, tell
+from .extra_work import DRAFT, NOTICE, audit, items_text, limit_balance, status, tell
 from .orders import FlowError
 
 logger = logging.getLogger(__name__)
@@ -91,18 +91,43 @@ class ExtraWorkPoller(Poller):
             await self._save_card(session, client, payment)
 
     async def _receipt_notices(self, session, order, client, operation, receipt):
-        if operation.purpose != Purpose.EXTRA or operation.receipt_status == "succeeded":
+        if operation.purpose != Purpose.EXTRA:
+            return await super()._receipt_notices(session, order, client, operation, receipt)
+        summary_due = operation.mode == "card" and operation.limit_consent_id is not None
+        receipt_status = operation.receipt_status or "pending"
+        key = f"extra-receipt:{operation.id}"
+        if summary_due and receipt_status != "pending":
+            pending = await session.scalar(select(Notification.id).where(
+                Notification.key == f"{order.id}:{NOTICE}:{key}:pending:0",
+            ))
+            summary_due = pending is None
+        if receipt_status == "succeeded" and not summary_due:
             return await super()._receipt_notices(session, order, client, operation, receipt)
         master = await session.get(Approval, operation.master_approval_id)
         if master is None or "draft_id" not in master.details:
             return await super()._receipt_notices(session, order, client, operation, receipt)
         draft = await self.extra._get_draft(session, order, master.details["draft_id"])
-        receipt_status = operation.receipt_status or "pending"
+        if summary_due:
+            return await self._limit_charge_notice(session, order, client, operation, receipt, draft, receipt_status)
         message = ("Проверяем регистрацию чека." if receipt_status == "pending" else
                    "ЮKassa сообщила об ошибке регистрации чека.")
         rows = await self.extra._rows(session, order, draft)
-        await tell(session, order, client.tg_id, f"extra-receipt:{operation.id}:{receipt_status}",
+        await tell(session, order, client.tg_id, f"{key}:{receipt_status}",
                    f"Допработы оплачены. {message}\n{items_text(snapshot(row) for row in rows)}")
+        if receipt_status == "canceled":
+            await notify(session, order, order.master_tg_id, "receipt_failed", str(operation.id),
+                         purpose=operation.purpose, amount=str(operation.amount))
+
+    async def _limit_charge_notice(self, session, order, client, operation, receipt, draft, receipt_status):
+        balance = await limit_balance(session, order, client)
+        reason = draft.details.get("master_notes", {}).get("reason") or draft.details["finding"]
+        rows = await self.extra._rows(session, order, draft)
+        text = extra_charge_text(operation.amount, balance.available, receipt_status, reason,
+                                 items_text(snapshot(row) for row in rows),
+                                 fiscal=(receipt or {}).get("fiscal_document_number"))
+        if receipt_status == "succeeded":
+            return await super()._receipt_notices(session, order, client, operation, receipt, client_summary=text)
+        await tell(session, order, client.tg_id, f"extra-receipt:{operation.id}:{receipt_status}", text)
         if receipt_status == "canceled":
             await notify(session, order, order.master_tg_id, "receipt_failed", str(operation.id),
                          purpose=operation.purpose, amount=str(operation.amount))

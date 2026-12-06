@@ -16,8 +16,8 @@ async def test_completed_extra_can_be_reoffered_after_refusal(bot):
     after = await propose(bot, working, covered=True)
     ready = await bot.tg.wait_message(MASTER, button="Допработы выполнены", after=after)
     token = re.search(r"\?start=([\w-]+)", order.qr["caption"])[1]
-    limit = await say(bot, CLIENT, f"/start {token}", button="Только с согласованием")
-    await click(bot, CLIENT, "Только с согласованием", limit, contains="отдельное согласование")
+    limit = await say(bot, CLIENT, f"/start {token}", button="Спрашивать каждый раз")
+    await click(bot, CLIENT, "Спрашивать каждый раз", limit, contains="отдельное согласование")
     after = marker(bot)
     await click(bot, MASTER, "Допработы выполнены", ready, contains="Запросили согласие")
     first = await bot.tg.wait_message(CLIENT, contains="720 ₽", button="Отказаться", after=after)
@@ -172,6 +172,7 @@ async def test_redo_notifies_master_and_client_can_request_time(bot):
     card = await bot.tg.wait_message(OWNER, button="Подтвердить", after=after)
     await click(bot, OWNER, "Подтвердить", card, contains="Решение принято")
     client = await bot.tg.wait_message(CLIENT, button="Запросить время", after=after)
+    assert "Согласовали бесплатную переделку" in client["text"]
     task = await bot.tg.wait_message(MASTER, contains="повторный осмотр", after=after)
     assert f"Заказ №{order.number}" in task["text"]
     after = marker(bot)
@@ -180,7 +181,8 @@ async def test_redo_notifies_master_and_client_can_request_time(bot):
     await click(bot, CLIENT, "Запросить время", client, contains="Мастер получил запрос")
     await click(bot, MASTER, "Предложить время", request, contains="Напишите, когда")
     await say(bot, MASTER, "Завтра в 15:30", contains="Предложение отправлено")
-    await bot.tg.wait_message(CLIENT, contains="Завтра в 15:30", after=after)
+    visit = await bot.tg.wait_message(CLIENT, contains="Завтра в 15:30", after=after)
+    assert "повторного осмотра" in visit["text"]
     assert [call.name for call in bot.mcp.writes] == ["create_payment", "create_invoice"]
 
 

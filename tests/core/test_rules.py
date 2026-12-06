@@ -218,21 +218,26 @@ async def test_limit_exact_boundary_remaining_and_explicit_extra(core_db, core_a
     assert (await core_db.guard.create_payment(approved))["status"] == "succeeded"
 
 
-async def test_unlimited_does_not_authorize_an_expired_consent(core_db, core_action, ready_charge):
+@pytest.mark.parametrize("expired", [False, True])
+async def test_legacy_unlimited_requires_explicit_consent(core_db, core_action, ready_charge, expired):
     result = await core_db.guard.create_payment(ready_charge)
     core_db.fake.pay(result["id"])
     await core_db.poller.tick()
-    await core_db.billing.set_limit(ready_charge.order_id, core_action(CLIENT, 3), Decimal(0), unlimited=True)
-    charge = await extra_charge(core_db, core_action, ready_charge, 10, "TIMING_WORK")
-    assert (await core_db.guard.create_payment(charge))["status"] == "succeeded"
+    await core_db.billing.set_limit(ready_charge.order_id, core_action(CLIENT, 3), Decimal(0))
     async with core_db.sessions.begin() as session:
         limit = await session.get(ClientLimit, ready_charge.order_id)
         grant = await session.get(Approval, limit.consent_id)
-        grant.valid_until = now() - timedelta(seconds=1)
-    charge = await extra_charge(core_db, core_action, ready_charge, 20, "PLUG")
+        limit.unlimited = True
+        grant.details = {**grant.details, "unlimited": True}
+        if expired:
+            grant.valid_until = now() - timedelta(seconds=1)
+    charge = await extra_charge(core_db, core_action, ready_charge, 10, "TIMING_WORK")
     with pytest.raises(GuardViolation) as err:
         await core_db.guard.create_payment(charge)
     assert err.value.reason == "limit"
+    assert core_db.fake.calls["create_payment"] == 1
+    approved = await extra_charge(core_db, core_action, ready_charge, 20, "TIMING_WORK", use_limit=False)
+    assert (await core_db.guard.create_payment(approved))["status"] == "succeeded"
 
 
 async def refund_command(core_db, core_action, ready_charge, *, actor=OWNER, number=30):

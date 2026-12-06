@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from master_kassa.bot.claims import ClaimAction, _order_buttons, register_claims, select_order
 from master_kassa.bot.notifications import Delivery, render
-from master_kassa.db.models import Approval, AuditLog, Notification, PaymentOp, RefundOp
+from master_kassa.db.models import Approval, AuditLog, Client, Notification, PaymentOp, RefundOp
 from master_kassa.domain.money import amount_json
 from master_kassa.domain.receipt import check_receipt
 from master_kassa.llm.investigation import MAX_CALLS, Investigation
@@ -57,9 +57,21 @@ async def test_claim_saved_before_investigation_and_redo_text_uses_order(setup, 
     async with setup.sessions() as session:
         notice = await session.scalar(select(Notification).where(Notification.kind == "claim_resolution"))
         assert f"заказу №{setup.order.id}" in notice.data["message"]
-        assert "повторный осмотр" in notice.data["message"]
+        assert "Согласовали бесплатную переделку" in notice.data["message"]
+        assert "повторный осмотр" not in render(notice, True)[0]
         assert "9001" not in notice.data["message"] and "вернули" not in notice.data["message"]
     assert setup.provider.calls["create_refund"] == 0
+
+
+@pytest.mark.parametrize(("name", "label"), [("Анна", "Анна"), ("", f"Telegram ID {CLIENT}")])
+async def test_refund_card_identifies_client_separately_from_complaint(setup, name, label):
+    async with setup.sessions.begin() as session:
+        client = await session.get(Client, setup.order.client_id)
+        client.name = name
+    await submit(setup)
+    text, _ = render(await proposal(setup), True)
+    assert f"Клиент: {label}" in text.splitlines()
+    assert "Обращение: Снова стучит после ремонта." in text.splitlines()
 
 
 @pytest.mark.parametrize("invalid", [{"registered_at": {"private": True}}, {"payment_id": None},

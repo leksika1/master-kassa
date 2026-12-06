@@ -27,8 +27,16 @@ async def checkout_details(session, order, operation):
     if not url or operation.status != OperationStatus.PENDING:
         return None
     limit = await session.get(ClientLimit, order.id) if operation.purpose == Purpose.DIAGNOSTICS else None
-    return {"url": url, "operation_id": operation.id, "purpose": operation.purpose, "amount": str(operation.amount),
-            "limit_version": limit.consent_id if limit else 0}
+    details = {"url": url, "operation_id": operation.id, "purpose": operation.purpose,
+               "amount": str(operation.amount), "limit_version": limit.consent_id if limit else 0}
+    if operation.purpose == Purpose.FINAL:
+        lines = await order_lines(session, order.id, EstimateLine.approval_id == operation.master_approval_id)
+        details["items"] = _final_items(lines)
+    return details
+
+
+def _final_items(lines):
+    return [{"name": row.name, "quantity": str(row.quantity), "amount": str(row.total)} for row in lines]
 
 
 def failed_checkout_details(operation, method):
@@ -85,6 +93,7 @@ class Billing:
         paid = {purpose: total for purpose, total in totals}
         return {"amount": str(total_amount([snapshot(row) for row in lines])),
                 "last4": method.last4 if method else None, "card": card_key(method) if method else None,
+                "items": _final_items(lines),
                 "diagnostics_paid": str(paid.get(Purpose.DIAGNOSTICS, 0)),
                 "extra_paid": str(paid.get(Purpose.EXTRA, 0))}
 
@@ -138,9 +147,8 @@ class Billing:
             return limit.consent_id if limit else 0
 
     async def set_limit(self, order_id: int, action: HumanAction, amount: Decimal, *,
-                        unlimited: bool = False, expected_version: int | None = None,
-                        prompt_id: int | None = None):
-        if not amount.is_finite() or not 0 <= amount <= MAX_AMOUNT or amount != rub(amount) or unlimited and amount:
+                        expected_version: int | None = None, prompt_id: int | None = None):
+        if not amount.is_finite() or not 0 <= amount <= MAX_AMOUNT or amount != rub(amount):
             raise FlowError("Введите неотрицательную сумму с точностью до копеек.")
         async with self.sessions.begin() as session:
             order, _ = await self.orders.client_order(session, order_id, action.actor)
@@ -152,7 +160,7 @@ class Billing:
             if expected_version is not None and actual_version != expected_version:
                 raise LimitOutdated("Настройки лимита уже изменились. Используйте новые кнопки.")
             grant = from_action(order, action, ConsentType.CLIENT_LIMIT, Purpose.EXTRA, amount,
-                                unlimited=unlimited)
+                                unlimited=False)
             if prompt_id is not None:
                 grant.details = {**grant.details, "prompt_id": prompt_id, "limit_version": expected_version}
             session.add(grant)
@@ -160,7 +168,7 @@ class Billing:
             if limit is None:
                 limit = ClientLimit(work_order_id=order.id)
                 session.add(limit)
-            limit.amount, limit.consent_id, limit.unlimited = amount, grant.id, unlimited
+            limit.amount, limit.consent_id, limit.unlimited = amount, grant.id, False
 
     async def finish_work(self, order_id: int, action: HumanAction):
         async with self.sessions.begin() as session:

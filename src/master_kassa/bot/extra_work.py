@@ -37,7 +37,10 @@ async def start_finding(message, state, runtime, order_id, actor):
             raise FlowError("Допработы можно предложить после начала ремонта.")
     await state.set_state(ExtraInput.finding)
     await state.set_data({"order_id": order_id})
-    await message.answer("Опишите голосом или текстом, что нашли и какие работы и детали нужны.")
+    await message.answer(
+        "Опишите голосом или текстом, что нашли и какие работы и детали нужны. "
+        "В тексте можно добавить отдельные строки «Причина: …», «Срок: …» и «Если отложить: …»."
+    )
 
 
 async def choose_order(message: Message, command: CommandObject, state: FSMContext, runtime):

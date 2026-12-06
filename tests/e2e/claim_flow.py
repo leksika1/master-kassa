@@ -44,7 +44,9 @@ async def submit_claim(
     script_investigation(bot, indexes=indexes, prelude=prelude, warranty_category=warranty_category)
     after = marker(bot)
     await say(bot, CLIENT, f"/claim {complaint}", contains="передана на рассмотрение")
-    return await bot.tg.wait_message(OWNER, contains=rendered or f"Клиент: {complaint}", after=after)
+    card = await bot.tg.wait_message(OWNER, contains=rendered or f"Обращение: {complaint}", after=after)
+    assert "Клиент: Клиент" in card["text"].splitlines()
+    return card
 
 
 def payment_reference(card):
