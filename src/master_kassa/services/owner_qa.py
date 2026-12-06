@@ -1,13 +1,22 @@
+import re
 from datetime import datetime
 
 from master_kassa.db.models import Business, now
 from master_kassa.llm.owner_agent import OwnerAgent
 from master_kassa.llm.owner_tools import OwnerTools
 from master_kassa.services.analytics import BUSINESS_TIME, Analytics
+from master_kassa.services.debtors import Debtors
 from master_kassa.services.digest import UNPAID_DAYS, daily_digest
 from master_kassa.services.orders import FlowError
 from master_kassa.services.owner_mcp import OwnerMCP
 from master_kassa.services.request_limits import ExpensiveRequests
+
+MONEY_QUESTION = re.compile(
+    r"\b(?:долг\w*|задолж\w*|должн\w*|должен|должна|должны|денег|деньг\w*|"
+    r"оплат\w*|уплат\w*|неоплат\w*|недоплат\w*|нерасчет\w*|рассчита\w*|"
+    r"выруч\w*|доход\w*|прибыл\w*|касс\w*|сумм\w*|заработ\w*|платеж\w*|чек\w*|счет\w*|"
+    r"доп[ .-]*работ\w*|сколько\s+принес\w*)\b",
+)
 
 
 class OwnerQA:
@@ -15,6 +24,7 @@ class OwnerQA:
                  *, expensive: ExpensiveRequests | None = None):
         self.analytics, self.provider, self.agent = analytics, provider, agent
         self.expensive = expensive if expensive is not None else ExpensiveRequests()
+        self.debtors = Debtors(analytics.sessions, analytics.business_id, provider.guard)
 
     async def allowed(self, actor: int) -> bool:
         async with self.analytics.sessions() as session:
@@ -44,3 +54,9 @@ class OwnerQA:
     async def unpaid(self, actor: int, *, at: datetime | None = None) -> str:
         await self.require_owner(actor)
         return (await self.analytics.unpaid(UNPAID_DAYS, at or now())).text
+
+    async def reminder_count(self, actor: int, question: str | None = None) -> int:
+        if question is not None and not MONEY_QUESTION.search(question.casefold().replace("ё", "е")):
+            return 0
+        await self.require_owner(actor)
+        return await self.debtors.count()

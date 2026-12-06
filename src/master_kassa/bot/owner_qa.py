@@ -6,6 +6,7 @@ from aiogram.filters import Command, Filter, StateFilter
 from aiogram.types import Message
 
 from master_kassa.bot.common import send_long
+from master_kassa.bot.keyboards import debtor_offer
 from master_kassa.bot.voice import transcribe_voice
 from master_kassa.config import Settings
 from master_kassa.llm.owner_agent import OwnerAgent, ToolChat
@@ -51,13 +52,18 @@ async def digest(message: Message, owner_qa: OwnerQA):
 
 
 async def unpaid(message: Message, owner_qa: OwnerQA):
-    await send_long(message, await owner_qa.unpaid(message.from_user.id))
+    await send_with_reminder(message, owner_qa, await owner_qa.unpaid(message.from_user.id))
+
+
+async def send_with_reminder(message: Message, owner_qa: OwnerQA, text: str, question: str | None = None):
+    count = await owner_qa.reminder_count(message.from_user.id, question)
+    await send_long(message, text, reply_markup=debtor_offer(count) if count else None)
 
 
 async def question(message: Message, owner_qa: OwnerQA):
     with owner_qa.expensive.admit(message.from_user.id):
         result = await owner_qa.answer(message.from_user.id, message.text)
-    await send_long(message, result)
+    await send_with_reminder(message, owner_qa, result, message.text)
 
 
 async def voice_question(message: Message, bot: Bot, runtime, owner_qa: OwnerQA):
@@ -66,7 +72,7 @@ async def voice_question(message: Message, bot: Bot, runtime, owner_qa: OwnerQA)
     with owner_qa.expensive.admit(actor):
         transcript = await transcribe_voice(bot, message.voice, runtime.stt)
         result = await owner_qa.answer(actor, transcript)
-    await send_long(message, result)
+    await send_with_reminder(message, owner_qa, result, transcript)
 
 
 def build_router() -> Router:
