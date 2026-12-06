@@ -65,7 +65,7 @@ func Register(router Router, service *Service, messenger Messenger, voice VoiceI
 	b := &Bot{service, messenger, voice}
 	router.Command("extra", b.chooseOrder)
 	router.Message(b.handleMessage)
-	router.Callback([]string{"x_new", "x_confirm", "x_done", "x_retry", "x_yes", "x_no", "x_reply", "x_answer", "x_subset"}, b.extraCallback)
+	router.Callback([]string{"x_new", "x_confirm", "x_done", "x_retry", "x_reoffer", "x_yes", "x_no", "x_reply", "x_answer", "x_subset"}, b.extraCallback)
 	return b
 }
 
@@ -312,6 +312,18 @@ func (b *Bot) extraCallback(ctx context.Context, cb Callback, session *Session) 
 	switch cb.Verb {
 	case "x_yes", "x_no", "x_reply":
 		return b.clientCallback(ctx, cb, session)
+	case "x_reoffer":
+		target, err := parseOffer(cb.OrderID, cb.Arg)
+		if err != nil {
+			return err
+		}
+		if err := b.service.ReofferPayment(ctx, target, cb.action("Запросить оплату выполненных допработ снова")); err != nil {
+			return err
+		}
+		if err := b.messenger.AnswerCallback(ctx, cb.ID); err != nil {
+			return err
+		}
+		return b.say(ctx, cb.ChatID, "Запрос отправлен клиенту.")
 	}
 	target, err := strconv.ParseInt(cb.Arg, 10, 64)
 	if err != nil {

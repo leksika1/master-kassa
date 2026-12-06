@@ -10,6 +10,41 @@ import (
 	"strconv"
 )
 
+func (s *Service) ReofferPayment(ctx context.Context, target OfferRef, action Action) error {
+	return s.store.InTx(ctx, func(tx Tx) error {
+		order, err := s.masterOpen(ctx, tx, target.OrderID, action.Actor)
+		if err != nil {
+			return err
+		}
+		draft, err := getDraft(ctx, tx, order.ID, target.DraftID)
+		if err != nil {
+			return err
+		}
+		if draft.Details.text("state") != paymentDeclined || !draft.Details.flag("done") || draft.Details.id("offer_version") != target.Version {
+			return FlowError("Запрос уже изменился. Откройте актуальную карточку заказа.")
+		}
+		active, err := tx.HasActiveExtraPayment(ctx, order.ID, draft.Details.id("master_id"))
+		if err != nil {
+			return err
+		}
+		if active {
+			return &GuardViolation{Reason: "active", Message: "По этим работам уже есть оплата или действующая ссылка."}
+		}
+		client, err := tx.Client(ctx, order.ClientID)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.ExtraLines(ctx, order.ID, draft.ID)
+		if err != nil {
+			return err
+		}
+		if err := offer(ctx, tx, order, client, draft, rows, nil, ""); err != nil {
+			return err
+		}
+		return audit(ctx, tx, order.ID, "payment_consent_requested_again", true)
+	})
+}
+
 func (s *Service) Complete(ctx context.Context, orderID, draftID int64, action Action) (*PaymentResult, error) {
 	err := s.store.InTx(ctx, func(tx Tx) error {
 		if _, err := s.masterOpen(ctx, tx, orderID, action.Actor); err != nil {

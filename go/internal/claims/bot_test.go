@@ -76,7 +76,7 @@ func TestRegisteredBotHandlesClientTextAndOwnerCallback(t *testing.T) {
 	router, messenger, session := &testRouter{}, &testMessenger{}, &testSession{}
 	RegisterBot(router, f.Service, messenger, func(_ context.Context, msg Message, _ Session) (bool, error) {
 		return msg.ReplyToMessageID == 18, nil
-	})
+	}, nil)
 	for _, msg := range []Message{
 		{ChatID: clientID, Actor: clientID, ID: 19, Text: "Да, согласен", ReplyToMessageID: 18},
 		{ChatID: ownerID, Actor: ownerID, ID: 20, Text: "Покажи возвраты"},
@@ -106,6 +106,82 @@ func TestRegisteredBotHandlesClientTextAndOwnerCallback(t *testing.T) {
 	}
 }
 
+func TestClientTextRequiresConfirmationUnlessComplaintIsClear(t *testing.T) {
+	for text, expected := range map[string]bool{
+		"Спасибо!": false, "После ремонта больше не стучит": false, "После ремонта снова стучит": true,
+		"Появилась течь": true, "Верните деньги": true, "неработает": false,
+	} {
+		if complaintIntent(text) != expected {
+			t.Errorf("unexpected intent for %q", text)
+		}
+	}
+	f := setup(t)
+	router, messenger, session := &testRouter{}, &testMessenger{}, &testSession{}
+	awaiting := true
+	RegisterBot(router, f.Service, messenger, nil, func(context.Context, int64) (bool, error) { return awaiting, nil })
+	msg := Message{ChatID: clientID, Actor: clientID, ID: 22, Text: "Есть проблема"}
+	handled, err := router.text(t.Context(), msg, session)
+	if err != nil || !handled || !strings.Contains(messenger.sent[0].Text, "актуальную смету") || len(f.db.approvals) != 0 {
+		t.Fatalf("awaiting estimate routing: %+v, %v", messenger.sent, err)
+	}
+	awaiting = false
+	handled, err = router.text(t.Context(), msg, session)
+	if err != nil || !handled || len(messenger.sent) != 2 || len(messenger.sent[1].Keyboard) != 1 || len(f.db.approvals) != 0 {
+		t.Fatalf("ambiguous intake: %+v, %v", messenger.sent, err)
+	}
+	cb := Callback{ID: "confirm", Actor: clientID, Data: messenger.sent[1].Keyboard[0][0].CallbackData, Message: Message{ID: 50, ChatID: clientID}}
+	for range 2 {
+		if handled, err := router.callback(t.Context(), cb, session); err != nil || !handled {
+			t.Fatalf("confirmation: %t, %v", handled, err)
+		}
+	}
+	claim := f.db.approvals[1]
+	if len(f.db.approvals) != 1 || claim.MessageID != msg.ID || claim.Text != msg.Text || claim.Actor != clientID {
+		t.Fatalf("confirmation lost the original message or duplicated the claim: %+v", f.db.approvals)
+	}
+}
+
+func TestRedoVisitIsRestrictedToTheClientAndAssignedMaster(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	order := f.db.orders[orderID]
+	order.MasterTelegramID = 101
+	f.db.orders[orderID] = order
+	id := f.submit(t, 20)
+	claim := f.db.approvals[id]
+	claim.Details = withFields(claim.Details, map[string]any{"decision": redo})
+	f.db.approvals[id] = claim
+	if err := f.RequestVisit(ctx, id, clientID); err == nil {
+		t.Fatal("client requested a visit before the owner approved it")
+	}
+	if _, err := f.Approve(ctx, id, 1, ownerAction(21), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notices("claim_redo_master")) != 1 || f.rules.sends.Load() != 0 {
+		t.Fatal("redo did not notify the master or sent a refund")
+	}
+	if err := f.RequestVisit(ctx, id, ownerID); err == nil {
+		t.Fatal("a different Telegram user requested a visit")
+	}
+	if err := f.SuggestVisit(ctx, id, ownerID, nil); err == nil {
+		t.Fatal("a different Telegram user opened the scheduling dialogue")
+	}
+	action := HumanAction{Actor: 101, MessageID: 25, EventKey: "msg:25", Text: " Завтра в 15:30 "}
+	for range 2 {
+		if err := f.RequestVisit(ctx, id, clientID); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.SuggestVisit(ctx, id, 101, &action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requests, suggestions := f.notices("claim_visit_request"), f.notices("claim_visit_time")
+	if len(requests) != 1 || requests[0].Recipient != 101 || len(suggestions) != 1 || suggestions[0].Recipient != clientID ||
+		field[string](suggestions[0].Data, "time") != "Завтра в 15:30" {
+		t.Fatalf("visit notices were misrouted, duplicated or lost the time: %+v, %+v", requests, suggestions)
+	}
+}
+
 func TestClaimCommandOrderPaginationAndStaleIntake(t *testing.T) {
 	f := setup(t)
 	for id := int64(11); id <= 19; id++ {
@@ -115,7 +191,7 @@ func TestClaimCommandOrderPaginationAndStaleIntake(t *testing.T) {
 		f.db.assets[id] = strings.Repeat("🚙", 60)
 	}
 	router, messenger, session := &testRouter{}, &testMessenger{}, &testSession{}
-	RegisterBot(router, f.Service, messenger, nil)
+	RegisterBot(router, f.Service, messenger, nil, nil)
 	msg := Message{ChatID: clientID, Actor: clientID, ID: 21, Text: "/claim"}
 	if err := router.commands["claim"](t.Context(), msg, "", session); err != nil || session.State() != complaintState {
 		t.Fatalf("claim command did not enter intake: %v", err)
@@ -160,7 +236,7 @@ func TestBotRefundEditorAndExternalReconciliationCommand(t *testing.T) {
 	f := setup(t)
 	id := f.submit(t, 20)
 	router, messenger, session := &testRouter{}, &testMessenger{}, &testSession{}
-	RegisterBot(router, f.Service, messenger, nil)
+	RegisterBot(router, f.Service, messenger, nil, nil)
 	cb := Callback{ID: "edit", Actor: ownerID, Message: Message{ID: 30, ChatID: ownerID}}
 	click := func(verb string, value int) {
 		t.Helper()

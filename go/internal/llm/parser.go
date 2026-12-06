@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"regexp"
 	"strings"
@@ -49,11 +48,15 @@ type catalogEntry struct {
 	Unit     string   `json:"unit"`
 }
 
-var parseFailure = errors.New("Не удалось разобрать запись. Уточните позиции или введите коды вручную.")
+type ParseError string
+
+func (e ParseError) Error() string { return string(e) }
+
+const parseFailure = ParseError("Не удалось разобрать запись. Уточните позиции или введите коды вручную.")
 
 func (p Parser) Parse(ctx context.Context, transcript string, c *codifier.Catalog) (Parsed, error) {
 	if strings.TrimSpace(transcript) == "" || utf8.RuneCountInString(transcript) > 12000 {
-		return Parsed{}, errors.New("Нужен текст работ до 12 000 символов.")
+		return Parsed{}, ParseError("Нужен текст работ до 12 000 символов.")
 	}
 	var decoded response
 	if p.Client == nil {

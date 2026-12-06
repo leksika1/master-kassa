@@ -5,11 +5,19 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/leksika1/master-kassa/go/internal/db"
+	"github.com/leksika1/master-kassa/go/internal/domain"
 	"github.com/leksika1/master-kassa/go/internal/extrawork"
 	"github.com/leksika1/master-kassa/go/internal/mcp"
+	"github.com/leksika1/master-kassa/go/internal/rules"
 )
 
 type ExtraStore struct{ Orders *Orders }
+
+func declinedExtraPayments(ctx context.Context, q db.Queryer, order int) ([]db.Approval, error) {
+	rows, err := q.Query(ctx, "select "+db.ApprovalColumns+` from approvals
+		where work_order_id=$1 and type=$2 and details->>'state'='payment_declined' order by id`, order, extrawork.DraftType)
+	return db.All(rows, err, db.ScanApproval)
+}
 
 func (s ExtraStore) InTx(ctx context.Context, work func(extrawork.Tx) error) error {
 	return s.Orders.DB.Tx(ctx, func(q pgx.Tx) error { return work(ExtraTx{s.Orders, q}) })
@@ -252,6 +260,10 @@ func (t ExtraTx) PaymentForApproval(ctx context.Context, order int64, purpose st
 }
 func (t ExtraTx) HasUnpaidExtra(ctx context.Context, order int64) (bool, error) {
 	return hasUnpaidExtra(ctx, t.Query, int(order))
+}
+func (t ExtraTx) HasActiveExtraPayment(ctx context.Context, order, masterID int64) (bool, error) {
+	master := int(masterID)
+	return rules.HasActive(ctx, t.Query, int(order), domain.Extra, &master)
 }
 func (t ExtraTx) Notify(ctx context.Context, n extrawork.Notification) error {
 	return db.Enqueue(ctx, t.Query, int(n.OrderID), n.Recipient, n.Key, n.Kind, db.Object(n.Data))

@@ -188,6 +188,11 @@ func (p *Poller) payment(ctx context.Context, op db.Operation, recovered mcp.Obj
 	}
 	var receipt mcp.Object
 	if status == domain.Succeeded {
+		if op.Purpose == domain.Diagnostics && op.Reconciled == nil {
+			if err := p.applyPayment(ctx, op, status, paymentID, payment, nil, checkout); err != nil {
+				return err
+			}
+		}
 		var err error
 		receipt, err = p.receipt(ctx, op, paymentID, "")
 		if err != nil {

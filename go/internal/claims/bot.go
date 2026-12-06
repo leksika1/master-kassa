@@ -4,16 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	pageSize       = 8
 	complaintState = "ClaimInput:complaint"
 	orderState     = "ClaimInput:order"
+	visitState     = "ClaimInput:visit_time"
 	intakeKey      = "claim_intake"
+	confirmKey     = "claim_confirmation"
+	visitKey       = "visit_claim_id"
 	editorKey      = "claim_editor"
 )
 
@@ -57,12 +63,13 @@ type bot struct {
 	service   *Service
 	messenger Messenger
 	other     OtherDialogActive
+	awaiting  func(context.Context, int64) (bool, error)
 }
 
 // RegisterBot mirrors register_claims and registers the owner's
 // reconcile_refund command from bot/owner.py. Register that command once.
-func RegisterBot(router Router, service *Service, messenger Messenger, other OtherDialogActive) {
-	b := bot{service: service, messenger: messenger, other: other}
+func RegisterBot(router Router, service *Service, messenger Messenger, other OtherDialogActive, awaiting func(context.Context, int64) (bool, error)) {
+	b := bot{service: service, messenger: messenger, other: other, awaiting: awaiting}
 	router.OnCommand("claim", b.command)
 	router.OnCommand("reconcile_refund", b.reconcileExternal)
 	router.OnText(b.text)
@@ -95,6 +102,8 @@ func (b bot) text(ctx context.Context, msg Message, session Session) (bool, erro
 	switch session.State() {
 	case complaintState, orderState:
 		return b.start(ctx, msg, session, msg.Text, true)
+	case visitState:
+		return true, b.visitTime(ctx, msg, session)
 	case "":
 	default:
 		return false, nil
@@ -112,7 +121,65 @@ func (b bot) text(ctx context.Context, msg Message, session Session) (bool, erro
 	if slices.Contains(business.OwnerIDs, msg.Actor) || slices.Contains(business.MasterIDs, msg.Actor) {
 		return false, nil
 	}
-	return b.start(ctx, msg, session, msg.Text, false)
+	if msg.ReplyToMessageID == 0 && complaintIntent(msg.Text) {
+		return b.start(ctx, msg, session, msg.Text, false)
+	}
+	if b.awaiting != nil {
+		awaiting, err := b.awaiting(ctx, msg.Actor)
+		if err != nil {
+			return true, err
+		}
+		if awaiting {
+			return true, b.messenger.Send(ctx, msg.ChatID, "Ответьте на актуальную смету допработ или нажмите в ней кнопку «Написать ответ».", nil)
+		}
+	}
+	orders, err := b.service.store.ClientOrders(ctx, b.service.businessID, msg.Actor)
+	if err != nil || len(orders) == 0 {
+		return false, err
+	}
+	session.Set(confirmKey, claimIntake{Text: msg.Text, MessageID: msg.ID})
+	return true, b.messenger.Send(ctx, msg.ChatID, "Хотите сообщить о проблеме с заказом? Подтвердите отправку или используйте /claim.",
+		Keyboard{{button("Отправить претензию", "intake", msg.ID, 0, 0)}})
+}
+
+const complaintSpace = `[\s\p{Z}\x{0085}\x{001C}-\x{001F}]+`
+const symptomPattern = `(?:стучит|теч[её]т|глохнет|не` + complaintSpace + `работает)`
+
+var complaintPhrase = regexp.MustCompile(`(?i)(?:` + symptomPattern + complaintSpace + `после` + complaintSpace + `ремонта|` +
+	`(?:снова|опять)` + complaintSpace + symptomPattern + `|появил(?:ся|ась)` + complaintSpace + `(?:стук|течь)|` +
+	`прошу` + complaintSpace + `вернуть|верните` + complaintSpace + `деньги)`)
+var afterRepair = regexp.MustCompile(`(?i)после` + complaintSpace + `ремонта`)
+var symptom = regexp.MustCompile(`(?i)` + symptomPattern)
+
+func wordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_' }
+
+func wholePhrase(text string, start, end int) bool {
+	before, _ := utf8.DecodeLastRuneInString(text[:start])
+	after, _ := utf8.DecodeRuneInString(text[end:])
+	return !wordRune(before) && !wordRune(after)
+}
+
+func complaintIntent(text string) bool {
+	for _, match := range complaintPhrase.FindAllStringIndex(text, -1) {
+		if wholePhrase(text, match[0], match[1]) {
+			return true
+		}
+	}
+	for _, repair := range afterRepair.FindAllStringIndex(text, -1) {
+		before, _ := utf8.DecodeLastRuneInString(text[:repair[0]])
+		if wordRune(before) {
+			continue
+		}
+		rest, _, _ := strings.Cut(text[repair[1]:], "\n")
+		for _, match := range symptom.FindAllStringIndex(rest, -1) {
+			start, end := repair[1]+match[0], repair[1]+match[1]
+			if utf8.RuneCountInString(rest[:match[0]]) <= 100 && wholePhrase(text, start, end) &&
+				!strings.HasSuffix(strings.ToLower(text[:start]), "не ") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b bot) start(ctx context.Context, msg Message, session Session, complaint string, explicit bool) (bool, error) {
@@ -189,6 +256,10 @@ func (b bot) callback(ctx context.Context, cb Callback, session Session) (bool, 
 		return false, nil
 	}
 	switch action.verb {
+	case "intake":
+		return true, b.confirmIntake(ctx, cb, action.ref, session)
+	case "visit", "suggest_visit":
+		return true, b.visit(ctx, cb, action, session)
 	case "order", "orders":
 		return true, b.selectOrder(ctx, cb, action, session)
 	case "edit", "toggle", "lines", "save":
@@ -200,6 +271,65 @@ func (b bot) callback(ctx context.Context, cb Callback, session Session) (bool, 
 	default:
 		return false, nil
 	}
+}
+
+func (b bot) confirmIntake(ctx context.Context, cb Callback, source int64, session Session) error {
+	var pending claimIntake
+	if !session.Get(confirmKey, &pending) || pending.MessageID != source {
+		existing, err := b.service.ExistingSubmission(ctx, cb.Actor, fmt.Sprintf("msg:%d", source))
+		if err != nil {
+			return err
+		}
+		if existing == nil {
+			return FlowError("Запрос устарел. Для претензии отправьте /claim и описание проблемы.")
+		}
+		if err := b.messenger.AnswerCallback(ctx, cb.ID); err != nil {
+			return err
+		}
+		return b.acknowledge(ctx, cb.Message.ChatID, existing.ID, existing.OrderID)
+	}
+	if err := b.messenger.AnswerCallback(ctx, cb.ID); err != nil {
+		return err
+	}
+	message := cb.Message
+	message.Actor, message.ID = cb.Actor, source
+	_, err := b.start(ctx, message, session, pending.Text, true)
+	if err == nil {
+		session.Set(confirmKey, nil)
+	}
+	return err
+}
+
+func (b bot) visit(ctx context.Context, cb Callback, action claimAction, session Session) error {
+	text := "Мастер получил запрос и предложит время здесь."
+	if action.verb == "visit" {
+		if err := b.service.RequestVisit(ctx, action.ref, cb.Actor); err != nil {
+			return err
+		}
+	} else {
+		if err := b.service.SuggestVisit(ctx, action.ref, cb.Actor, nil); err != nil {
+			return err
+		}
+		session.SetState(visitState)
+		session.Set(visitKey, action.ref)
+		text = "Напишите, когда клиент может приехать на повторный осмотр."
+	}
+	if err := b.messenger.AnswerCallback(ctx, cb.ID); err != nil {
+		return err
+	}
+	return b.messenger.Send(ctx, cb.Message.ChatID, text, nil)
+}
+
+func (b bot) visitTime(ctx context.Context, msg Message, session Session) error {
+	var claimID int64
+	session.Get(visitKey, &claimID)
+	action := HumanAction{Actor: msg.Actor, MessageID: msg.ID, EventKey: fmt.Sprintf("msg:%d", msg.ID), Text: msg.Text}
+	if err := b.service.SuggestVisit(ctx, claimID, msg.Actor, &action); err != nil {
+		return err
+	}
+	session.SetState("")
+	session.Set(visitKey, nil)
+	return b.messenger.Send(ctx, msg.ChatID, "Предложение отправлено клиенту.", nil)
 }
 
 func (b bot) selectOrder(ctx context.Context, cb Callback, action claimAction, session Session) error {

@@ -188,6 +188,9 @@ func TestPartialRequiresTwoNewApprovalsAndQuestionIsAuditable(t *testing.T) {
 	if outcome != partial {
 		t.Fatal(outcome)
 	}
+	if got := f.store.data.approvals[previewID].Details.text("confirmed_at"); got != f.s.now().Format(time.RFC3339Nano) {
+		t.Fatalf("confirmation timestamp = %q", got)
+	}
 	_, err = f.s.Reply(f.ctx, OfferRef{1, draft, 1}, f.act(clientTG, "да"), yes, 0)
 	wantError(t, err, "обработан")
 	var child Approval

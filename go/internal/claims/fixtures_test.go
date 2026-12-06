@@ -105,7 +105,8 @@ func (m *memoryStore) RefundCandidates(_ context.Context, businessID int64, stal
 			(op.Status == unknown && op.RefundID == "") ||
 			(op.RefundID != "" && (op.Status == pending ||
 				(op.Status == succeeded && !terminalReceipt(op.ReceiptStatus)) ||
-				(op.Status == canceled && op.ReceiptStatus == ""))) {
+				(op.Status == canceled && (op.ReceiptStatus == "" ||
+					op.ReceiptStatus == noRefundReceipt && !field[bool](op.Result, "claim_cancellation_handled"))))) {
 			result = append(result, op)
 		}
 	}

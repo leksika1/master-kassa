@@ -82,6 +82,18 @@ func TestPartialDeclineCountsOnlyRemovedQuantity(t *testing.T) {
 		t.Fatal(r)
 	}
 	includes(t, r.text, "Моторное масло (объём сокращён) · 500,00 ₽")
+	store.responses[len(store.responses)-1].Details["confirmed_at"] = "2026-11-30T23:59:00+03:00"
+	a := service(store, nil, nil, nil, nil).analytics
+	for _, tc := range []struct {
+		period Period
+		amount string
+	}{{november, "500.00"}, {december, "900.00"}} {
+		r, err := a.extraWork(t.Context(), tc.period, "declined")
+		check(t, err)
+		if r.data["total_rub"] != tc.amount {
+			t.Fatalf("partial confirmation date put report total in the wrong period: %+v", r.data)
+		}
+	}
 }
 
 func TestRefundsUseClaimReasonAndLegacyFallback(t *testing.T) {

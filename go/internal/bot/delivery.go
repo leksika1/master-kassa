@@ -5,17 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/leksika1/master-kassa/go/internal/claims"
-	"github.com/leksika1/master-kassa/go/internal/extrawork"
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/leksika1/master-kassa/go/internal/claims"
 	"github.com/leksika1/master-kassa/go/internal/db"
 	"github.com/leksika1/master-kassa/go/internal/domain"
+	"github.com/leksika1/master-kassa/go/internal/extrawork"
 	"github.com/leksika1/master-kassa/go/internal/mcp"
 	"github.com/shopspring/decimal"
 )
@@ -180,7 +181,7 @@ func (d *Delivery) parts(n notification) ([]deliveryPart, error) {
 		return []deliveryPart{{text, controls}}, err
 	}
 	switch n.Kind {
-	case "claim_proposal", "claim_resolution", "refund_status", "refund_manual", "refund_receipt", "external_refund_review":
+	case "claim_proposal", "claim_resolution", "claim_redo_master", "claim_visit_request", "claim_visit_time", "refund_status", "refund_manual", "refund_receipt", "external_refund_review":
 		raw, err := json.Marshal(n.Data)
 		if err != nil {
 			return nil, err
@@ -307,14 +308,25 @@ func render(n notification, fake bool) (string, any, error) {
 	case "diagnostics_offer":
 		text = "Диагностика готова. " + fmt.Sprintf(startConsent, price)
 		markup = one(acceptCheckout, "join", order, "")
+	case "checkout_processing":
+		text = "Проверяем оплату. Откройте заказ позже, чтобы увидеть статус."
 	case "final_offer":
-		text = "Итого " + price + ". "
+		text = "К оплате за основной ремонт — " + price + "."
+		var paid []string
+		for _, item := range []struct{ key, label string }{{"diagnostics_paid", "диагностика"}, {"extra_paid", "допработы"}} {
+			if amount, err := domain.Decimal(data[item.key]); err == nil && amount.IsPositive() {
+				paid = append(paid, item.label+" — "+money(amount))
+			}
+		}
+		if len(paid) > 0 {
+			text += "\nУже оплачено: " + strings.Join(paid, ", ") + "."
+		}
 		var rows [][]Button
 		if card := mcp.Text(data, "card"); card != "" {
 			if last4 := mcp.Text(data, "last4"); last4 != "" {
-				text += "Списать с карты *" + last4 + "?"
+				text += "\nСписать с карты *" + last4 + "?"
 			} else {
-				text += "Списать сохранённым способом оплаты?"
+				text += "\nСписать сохранённым способом оплаты?"
 			}
 			rows = append(rows, []Button{button("Подтвердить списание", "card", order, card)})
 		}
@@ -335,6 +347,11 @@ func render(n notification, fake bool) (string, any, error) {
 			}
 			rows = append(rows, []Button{button("Новый счёт", "retryinv", order, opID)})
 			markup = keyboard(rows...)
+		}
+	case "diagnostics_paid_master", "diagnostics_paid_client":
+		text = fmt.Sprintf("Диагностика оплачена (%s). Чек регистрируется.", price)
+		if n.Kind == "diagnostics_paid_master" {
+			markup = one("Подготовить смету", "draft", order, "")
 		}
 	case "paid_master", "paid_client":
 		text = fmt.Sprintf("Оплачено %s (%s). Чек зарегистрирован.", price, subject)

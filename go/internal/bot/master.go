@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -75,22 +76,15 @@ func (r *Runtime) activeOrders(ctx context.Context, m *Message) error {
 	return r.say(ctx, m.Chat.ID, "Выберите заказ.", keyboard(rows...))
 }
 func (r *Runtime) masterAction(ctx context.Context, cb *Callback, verb string, id int, arg string) error {
+	chat := cb.Message.Chat.ID
+	if verb == "open" {
+		return r.openOrder(ctx, chat, id, cb.From.ID)
+	}
 	order, err := r.Orders.MasterOrder(ctx, id, cb.From.ID)
 	if err != nil {
 		return err
 	}
-	chat := cb.Message.Chat.ID
 	switch verb {
-	case "open":
-		options := map[string][2]string{
-			domain.Accepted: {"Диагностика готова", "diag"}, domain.DiagnosticsPaid: {"Подготовить смету", "draft"},
-			domain.EstimateConfirmed: {"Начать работы", "begin"}, domain.InProgress: {"Работы готовы", "done"}, domain.Paid: {"Закрыть заказ", "close"},
-		}
-		var markup any
-		if option, ok := options[order.Status]; ok {
-			markup = one(option[0], option[1], id, "")
-		}
-		return r.say(ctx, chat, fmt.Sprintf("Заказ №%d · %s", id, labels[order.Status]), markup)
 	case "diag":
 		result, err := r.Billing.DiagnosticsReady(ctx, id, callbackAction(cb, "Диагностика готова"))
 		if err != nil {
@@ -107,7 +101,7 @@ func (r *Runtime) masterAction(ctx context.Context, cb *Callback, verb string, i
 		}
 		if verb == "draft" {
 			r.setDialog(chat, &dialog{kind: "transcript", order: id, revision: order.Revision})
-			return r.say(ctx, chat, "Пришлите список работ голосом или текстом.", nil)
+			return r.say(ctx, chat, "Пришлите список работ голосом или текстом.", keyboard([]Button{manualButton(id)}))
 		}
 		r.setDialog(chat, &dialog{kind: "manual", order: id, revision: order.Revision})
 		catalog := []string{}
@@ -148,6 +142,59 @@ func (r *Runtime) masterAction(ctx context.Context, cb *Callback, verb string, i
 		return r.say(ctx, chat, "Заказ закрыт.", nil)
 	}
 	return nil
+}
+
+func (r *Runtime) openOrder(ctx context.Context, chat int64, id int, actor int64) error {
+	order, view, declined, err := r.Billing.MasterOrderView(ctx, id, actor)
+	if err != nil {
+		return err
+	}
+	options := map[string][2]string{
+		domain.Accepted: {"Диагностика готова", "diag"}, domain.DiagnosticsPaid: {"Подготовить смету", "draft"},
+		domain.EstimateConfirmed: {"Начать работы", "begin"}, domain.InProgress: {"Работы готовы", "done"}, domain.Paid: {"Закрыть заказ", "close"},
+	}
+	var rows [][]Button
+	if option, ok := options[order.Status]; ok {
+		rows = append(rows, []Button{button(option[0], option[1], id, "")})
+	}
+	switch order.Status {
+	case domain.DiagnosticsPaid:
+		rows = append(rows, []Button{manualButton(id)})
+	case domain.InProgress:
+		rows = append(rows, []Button{button("Предложить допработы", "x_new", id, "")})
+	}
+	for _, draft := range declined {
+		version, ok := domain.Int(draft.Details["offer_version"])
+		if draft.Amount == nil || !ok {
+			continue
+		}
+		label := "Запросить оплату снова · " + money(*draft.Amount)
+		rows = append(rows, []Button{button(label, "x_reoffer", id, fmt.Sprintf("%d.%d", draft.ID, version))})
+	}
+	text := fmt.Sprintf("Заказ №%d · %s", id, labels[order.Status]) + masterCheckoutHint(view.Kind, r.BotName, order.Token)
+	var markup any
+	if len(rows) > 0 {
+		markup = keyboard(rows...)
+	}
+	return r.say(ctx, chat, text, markup)
+}
+
+func manualButton(order int) Button { return button("Ввести вручную", "edit", order, "") }
+
+func masterCheckoutHint(kind, botName, token string) string {
+	hint := map[string]string{
+		"checkout":              "Клиенту доступна ссылка на оплату.",
+		"checkout_processing":   "Проверяем статус оплаты.",
+		"final_offer":           "Клиент может выбрать способ оплаты в заказе.",
+		"payment_failed_client": "Оплата отменена. Клиент может запросить новую ссылку в заказе.",
+	}[kind]
+	if hint == "" {
+		return ""
+	}
+	if kind == "checkout_processing" {
+		return "\n" + hint
+	}
+	return "\n" + hint + "\nСсылка на заказ для клиента\nhttps://t.me/" + botName + "?start=" + token
 }
 
 func (r *Runtime) showDraft(ctx context.Context, chat int64, order int, draft services.Draft) error {
@@ -193,6 +240,10 @@ func (r *Runtime) transcript(ctx context.Context, m *Message, state *dialog) err
 	}
 	draft, err := r.Orders.ProposeTranscript(ctx, state.order, m.From.ID, transcript, at)
 	if err != nil {
+		var parseErr llm.ParseError
+		if errors.As(err, &parseErr) {
+			return r.say(ctx, m.Chat.ID, parseErr.Error(), keyboard([]Button{manualButton(state.order)}))
+		}
 		return err
 	}
 	r.setDialog(m.Chat.ID, nil)

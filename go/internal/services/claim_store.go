@@ -59,7 +59,8 @@ func (s ClaimStore) RefundCandidates(ctx context.Context, business int64, stale 
   exists(select 1 from work_orders w where w.id=r.work_order_id and w.business_id=$1) and
   ((r.refund_id is null and (r.status='unknown' or r.status='reserved' and r.created_at<=$2)) or
   (r.refund_id is not null and (r.status='pending' or r.status='succeeded' and coalesce(r.receipt_status,'') not in ('succeeded','canceled')
-  or r.status='canceled' and r.receipt_status is null))) order by r.id`, business, stale)
+  or r.status='canceled' and (r.receipt_status is null or r.receipt_status='not_applicable'
+  and (r.result::jsonb->'claim_cancellation_handled') is distinct from 'true'::jsonb)))) order by r.id`, business, stale)
 	return db.All(rows, err, scanClaimRefund)
 }
 func (t claimTx) Business(id int64, lock bool) (*claims.Business, error) {
@@ -74,14 +75,14 @@ func (t claimTx) Business(id int64, lock bool) (*claims.Business, error) {
 	})
 }
 func (t claimTx) Order(id int64, lock bool) (*claims.Order, error) {
-	query := `select w.id,w.business_id,coalesce(c.tg_id,0),w.status,w.created_at,w.diagnostics_done_at,w.done_at,c.name,coalesce(c.email,''),coalesce(c.phone,'')
+	query := `select w.id,w.business_id,coalesce(c.tg_id,0),w.master_tg_id,w.status,w.created_at,w.diagnostics_done_at,w.done_at,c.name,coalesce(c.email,''),coalesce(c.phone,'')
   from work_orders w join clients c on c.id=w.client_id where w.id=$1`
 	if lock {
 		query += " for update of w"
 	}
 	return db.One(t.q.QueryRow(t.ctx, query, id), func(row db.Scanner) (claims.Order, error) {
 		var o claims.Order
-		err := row.Scan(&o.ID, &o.BusinessID, &o.ClientTelegramID, &o.Status, &o.CreatedAt, &o.DiagnosticsDoneAt, &o.DoneAt, &o.ClientName, &o.ClientEmail, &o.ClientPhone)
+		err := row.Scan(&o.ID, &o.BusinessID, &o.ClientTelegramID, &o.MasterTelegramID, &o.Status, &o.CreatedAt, &o.DiagnosticsDoneAt, &o.DoneAt, &o.ClientName, &o.ClientEmail, &o.ClientPhone)
 		return o, err
 	})
 }

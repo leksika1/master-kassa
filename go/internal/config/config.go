@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -105,7 +106,6 @@ func Load() (Settings, error) {
 		{"MCP_TIMEOUT_SECONDS", "12", time.Second, 120 * time.Second, &s.MCPTimeout},
 		{"STT_TIMEOUT_SECONDS", "30", time.Second, 120 * time.Second, &s.STTTimeout},
 		{"POLL_SECONDS", "5", time.Second, time.Duration(1<<63 - 1), &s.PollInterval},
-		{"REMINDER_HOURS", "24", time.Hour, time.Duration(1<<63-1) / 3, &s.ReminderAfter},
 	} {
 		n, err := strconv.ParseFloat(get(field.name, field.fallback), 64)
 		d := time.Duration(n * float64(field.unit))
@@ -113,6 +113,10 @@ func Load() (Settings, error) {
 			return s, fmt.Errorf("invalid %s", field.name)
 		}
 		*field.target = d
+	}
+	s.ReminderAfter, err = reminderInterval(get("REMINDER_HOURS", "24"))
+	if err != nil {
+		return s, err
 	}
 	production, err := parseBool(get("PRODUCTION", "false"))
 	if err != nil {
@@ -137,6 +141,21 @@ func Load() (Settings, error) {
 		}
 	}
 	return s, nil
+}
+
+func reminderInterval(raw string) (time.Duration, error) {
+	const maximum = time.Duration(1<<63-1) / 3
+	hours, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(hours) || hours <= 0 {
+		return 0, errors.New("invalid REMINDER_HOURS")
+	}
+	if hours > float64(maximum)/float64(time.Hour) {
+		return 0, errors.New("REMINDER_HOURS: Интервал напоминаний вне допустимого диапазона.")
+	}
+	if math.RoundToEven(hours*float64(time.Hour/time.Microsecond)) == 0 {
+		return 0, errors.New("REMINDER_HOURS: Интервал напоминаний слишком мал.")
+	}
+	return min(time.Duration(hours*float64(time.Hour)), maximum), nil
 }
 
 func parseBool(value string) (bool, error) {
