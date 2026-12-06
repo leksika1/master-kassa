@@ -160,7 +160,7 @@ async def harness(tmp_path, database_url):
             "MCP_TIMEOUT_SECONDS": "2", "MCP_READ_ATTEMPTS": "1",
             "LLM_BASE_URL": llm_url + "/v1", "LLM_API_KEY": LLM_KEY, "LLM_MODEL": "e2e-chat",
             "STT_MODE": "api", "STT_BASE_URL": llm_url + "/v1", "STT_API_KEY": STT_KEY,
-            "STT_MODEL": "e2e-audio", "POLL_SECONDS": "0.2",
+            "STT_MODEL": "e2e-audio", "POLL_SECONDS": "0.2", "QUIET_HOURS": "00:00-00:00",
         }
         scenario = Scenario(tg, mcp, llm, tmp_path, env)
         try:

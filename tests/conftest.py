@@ -19,6 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MASTER, CUSTOMER, OWNER = 101, 202, 303
 
 
+@pytest.fixture(autouse=True)
+def isolate_wall_clock_quiet_hours(monkeypatch):
+    # Delivery tests that exercise quiet hours supply their own service clock.
+    monkeypatch.setenv("QUIET_HOURS", "00:00-00:00")
+
+
 @dataclass
 class Core:
     sessions: Sessions

@@ -1,11 +1,13 @@
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from sqlalchemy import func, select
 
 from master_kassa.bot.texts import money, moneyless
+from master_kassa.config import SERVICE_TIME
 from master_kassa.db.models import (
-    Approval, AuditLog, Client, ClientLimit, EstimateLine, Notification, PaymentOp, WorkOrder, now,
+    Approval, AuditLog, Client, ClientLimit, EstimateLine, Notification, PaymentOp, WorkOrder, now, utc,
 )
 from master_kassa.db.repositories import approval_for_event, contact_of, locked_order, notify, order_lines, snapshot
 from master_kassa.domain.estimate import check_draft_quantities, estimate, total_amount
@@ -13,10 +15,10 @@ from master_kassa.domain.money import rub
 from master_kassa.domain.receipt import receipt_for
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.llm.extra_work import EXPLANATIONS, ExplanationWriter, ReplyClassifier
-from master_kassa.rules.consent import HumanAction, from_action, recorded
+from master_kassa.rules.consent import HumanAction, extra_consent_expiry, from_action, recorded
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.extra_limit import RESERVATION_PREFIX, limit_used
-from master_kassa.rules.guard import Charge, NON_CANCELED
+from master_kassa.rules.guard import Charge, ExtraConsentExpired, NON_CANCELED
 
 from .billing import Billing, card_key, schedule_link
 from .orders import FlowError
@@ -24,6 +26,9 @@ from .orders import FlowError
 DRAFT = "extra_draft"
 ANSWER = "extra_answer"
 NOTICE = "extra_work"
+CONSENT_REMINDER = "consent-reminder"
+CONSENT_HANDOFF = "consent-handoff"
+WITHDRAW_LABEL = "Отменить согласие"
 
 
 @dataclass(frozen=True)
@@ -57,17 +62,33 @@ def status(draft, state, **details):
     draft.details = {**draft.details, **details, "state": state}
 
 
+def waiting_for_consent(draft, version):
+    return draft is not None and draft.type == DRAFT and draft.details["state"] == "awaiting" and (
+        draft.details["offer_version"] == version and not draft.details.get("consent_answered")
+    )
+
+
+def stop_consent_reminders(draft):
+    draft.consent_reminder_at = None
+    status(draft, draft.details["state"], consent_answered=True)
+
+
+def consent_evening_cutoff(requested_at: datetime) -> datetime:
+    day = requested_at.astimezone(SERVICE_TIME).date()
+    return datetime.combine(day, time(17), SERVICE_TIME)
+
+
 def items_text(lines) -> str:
     return "\n".join(f"{line.name} · {moneyless(line.quantity)} {line.unit} · {money(line.total)}"
                      for line in lines)
 
 
-async def tell(session, order, recipient, key, text, *, buttons=(), offer=None):
+async def tell(session, order, recipient, key, text, *, buttons=(), offer=None, role=None, **data):
     parts = [text[start:start + 3500] for start in range(0, len(text), 3500)]
     for index, part in enumerate(parts):
         last = index == len(parts) - 1
-        await notify(session, order, recipient, NOTICE, f"{key}:{index}", text=part,
-                     buttons=list(buttons) if last else [], offer=offer if last else None)
+        await notify(session, order, recipient, NOTICE, f"{key}:{index}", role=role, text=part,
+                     buttons=list(buttons) if last else [], offer=offer if last else None, **data)
 
 
 class ExtraWork:
@@ -197,7 +218,9 @@ class ExtraWork:
                              f"остаток {money(balance.available - draft.amount)}")
                 await tell(session, order, client.tg_id, f"limit:{draft.id}",
                            f"Мастер обнаружил дополнительные работы. Делаем за {money(draft.amount)} "
-                           f"в рамках вашего лимита ({remaining}).\n{items_text(lines)}")
+                           f"в рамках вашего лимита ({remaining}).\n{items_text(lines)}",
+                           buttons=[(WITHDRAW_LABEL, "x_withdraw", f"{draft.id}.{approval.id}")],
+                           active_consent=f"{draft.id}.{approval.id}")
                 await self._ready(session, order, draft)
                 audit(session, order, "covered_by_limit")
             else:
@@ -216,17 +239,19 @@ class ExtraWork:
         status(draft, "approved", consent_id=approval.id, mode=mode,
                accepted_consent_id=draft.details.get("accepted_consent_id", approval.id))
 
-    async def _offer(self, session, order, client, draft, rows, method, generated=None):
+    async def _offer(self, session, order, client, draft, rows, method, generated=None, *, direct_reply=False):
         version = draft.details.get("offer_version", 0) + 1
         mode = "card" if method else "link"
-        status(draft, "awaiting", offer_version=version, mode=mode,
+        draft.consent_reminder_at = None
+        status(draft, "awaiting", offer_version=version, mode=mode, consent_answered=False,
+               consent_requested_at=None, consent_reminders=[], consent_evening_sent_at=None,
                card=card_key(method) if method else None, last4=method.last4 if method else None)
         explanation = generated or EXPLANATIONS["general"]
         target = f"{draft.id}.{version}"
         await tell(session, order, client.tg_id, f"offer:{target}",
                    f"{explanation}\n\n{items_text(snapshot(row) for row in rows)}\n\n"
                    f"{self._terms(draft)}\nСогласны? Ответьте на это сообщение или нажмите кнопку.",
-                   buttons=self.offer_buttons(target), offer=target)
+                   buttons=self.offer_buttons(target), offer=target, consent_offer=target, direct_reply=direct_reply)
         audit(session, order, "explanation_selected" if generated else "explanation_template")
         audit(session, order, f"consent_requested_{mode}")
 
@@ -307,6 +332,7 @@ class ExtraWork:
                 if await self._reply_recorded(session, action):
                     return "repeated"
                 self._check_offer(draft, version)
+                stop_consent_reminders(draft)
                 lines = {row.id: snapshot(row) for row in await self._rows(session, order, draft)}
             with self.orders.expensive.admit(action.actor):
                 classified = await self.classifier.classify(action.text, lines)
@@ -323,6 +349,7 @@ class ExtraWork:
             if await self._reply_recorded(session, action):
                 return "repeated"
             self._check_offer(draft, version)
+            stop_consent_reminders(draft)
             rows = await self._rows(session, order, draft)
             if label == "yes" and not draft.details.get("done"):
                 self._check_draft([snapshot(row) for row in rows])
@@ -346,12 +373,13 @@ class ExtraWork:
             session.add(evidence)
             await session.flush()
             if label == "yes" and mode == "card" and not usable_card:
-                await self._offer(session, order, client, draft, rows, None)
+                await self._offer(session, order, client, draft, rows, None, direct_reply=True)
                 audit(session, order, "card_conditions_changed")
                 return "reoffered"
             if label == "yes":
                 evidence.details = {**evidence.details, "mode": mode,
                                     "payment_method_id": method.payment_method_id if method else None}
+                self._set_consent_expiry(evidence)
                 self._accept(draft, rows, evidence, mode)
                 issue = draft.details.get("done", False)
                 if not issue:
@@ -391,6 +419,59 @@ class ExtraWork:
         if issue:
             await self.issue(order_id, draft_id)
         return label
+
+    def _set_consent_expiry(self, evidence):
+        ttl = timedelta(hours=self.guard.consent_settings.consent_ttl_hours)
+        evidence.valid_until = utc(evidence.created_at) + ttl
+
+    async def withdrawal_targets(self, actor, *, draft_id=None, offer_version=None):
+        query = select(Approval).join(WorkOrder).join(Client).where(
+            WorkOrder.business_id == self.orders.business_id, WorkOrder.closed_at.is_(None),
+            WorkOrder.status != OrderStatus.CLOSED, Client.tg_id == actor,
+            Approval.type == DRAFT, Approval.details["state"].as_string() == "approved",
+            Approval.details["done"].as_boolean().is_not(True),
+        ).order_by(Approval.id.desc())
+        if draft_id is not None:
+            query = query.where(Approval.id == draft_id)
+        if offer_version is not None:
+            query = query.where(Approval.details["offer_version"].as_integer() == offer_version)
+        async with self.sessions() as session:
+            return [(draft.work_order_id, draft.id, draft.details["consent_id"], draft.amount)
+                    for draft in await session.scalars(query)]
+
+    async def withdraw(self, order_id, draft_id, consent_id, action):
+        async with self.sessions.begin() as session:
+            order, _ = await self.orders.client_order(session, order_id, action.actor)
+            self._open(order)
+            draft = await self._get_draft(session, order, draft_id)
+            if draft.details.get("withdrawn_consent_id") == consent_id:
+                return False
+            if (draft.details["state"] != "approved" or draft.details.get("done")
+                    or draft.details.get("consent_id") != consent_id):
+                raise FlowError("Согласие можно отменить до отметки о выполнении работ.")
+            consent = await session.get(Approval, consent_id)
+            proof = from_action(
+                order, action, ConsentType.CLIENT_EXTRA, Purpose.EXTRA, draft.amount,
+                classification="no", draft_id=draft.id, master_approval_id=draft.details["master_id"],
+                withdrawn_consent_id=consent.id,
+            )
+            session.add(proof)
+            await session.flush()
+            details = {**consent.details, "withdrawal_id": proof.id}
+            if consent.type == ConsentType.CLIENT_LIMIT:
+                details["released_limit_consent_id"] = details.pop("limit_consent_id")
+            consent.details = details
+            at = now()
+            consent.valid_until = min(at, utc(consent.valid_until)) if consent.valid_until else at
+            status(draft, "declined", withdrawn_consent_id=consent.id)
+            stop_consent_reminders(draft)
+            for row in await self._rows(session, order, draft):
+                row.status = LineStatus.DECLINED
+            await tell(session, order, order.master_tg_id, f"withdrawal:{proof.id}",
+                       f"Клиент отменил согласие — не выполняйте допработы на {money(draft.amount)}.",
+                       role="master")
+            audit(session, order, "client_withdrew_consent", allowed=False)
+            return True
 
     def _check_draft(self, lines):
         try:
@@ -489,7 +570,8 @@ class ExtraWork:
         await tell(session, order, order.master_tg_id, f"ready:{draft.id}",
                    f"Допработы на {money(draft.amount)} согласованы. "
                    "Отметьте выполнение, когда они будут готовы.",
-                   buttons=[("Допработы выполнены", "x_done", str(draft.id))])
+                   buttons=[("Допработы выполнены", "x_done", str(draft.id))],
+                   active_consent=f"{draft.id}.{draft.details['consent_id']}")
 
     @staticmethod
     async def declined_payments(session, order):
@@ -548,6 +630,19 @@ class ExtraWork:
                              draft.details["mode"])
         try:
             result = await self.guard.create_payment(command)
+        except ExtraConsentExpired:
+            async with self.sessions.begin() as session:
+                order = await locked_order(session, order_id)
+                self._open(order)
+                draft = await self._get_draft(session, order, draft_id)
+                if draft.details["state"] == "done" and draft.details["consent_id"] == command.approval_id:
+                    rows = await self._rows(session, order, draft)
+                    await self._offer(session, order, client, draft, rows, None)
+                    await tell(session, order, order.master_tg_id, f"consent-expired:{command.approval_id}",
+                               "Срок согласия на допработы истёк. Запрашиваем новое согласие на оплату.",
+                               role="master")
+                    audit(session, order, "client_consent_expired", allowed=False)
+            return None
         except GuardViolation as exc:
             if exc.reason not in {"limit", "client"} or command.mode != "card":
                 if exc.reason in {"amount", "receipt", "master", "client", "work", "mode"}:
@@ -584,7 +679,10 @@ class ExtraWork:
         if (order.status == OrderStatus.CLOSED or draft.details["state"] != "done"
                 or draft.details["consent_id"] != operation.approval_id):
             return
-        source_valid = recorded(source, order, now()) and source.actor_tg_id == client.tg_id
+        at = now()
+        expiry = extra_consent_expiry(source, self.guard.consent_settings.consent_ttl_hours)
+        source_valid = (recorded(source, order, at) and source.actor_tg_id == client.tg_id
+                        and (expiry is None or at < expiry))
         if source_valid and source.type == ConsentType.CLIENT_LIMIT:
             balance = await limit_balance(session, order, client)
             source_valid = balance.grant is not None and balance.grant.id == operation.limit_consent_id
@@ -598,7 +696,7 @@ class ExtraWork:
             master_approval_id=operation.master_approval_id, classification=source.details["classification"],
             derived_from=source.id, canceled_card_id=operation.id,
         )
-        evidence.valid_until = source.valid_until
+        evidence.valid_until = expiry if expiry is not None else source.valid_until
         session.add(evidence)
         await session.flush()
         status(draft, "done", consent_id=evidence.id, mode="link")
@@ -624,6 +722,7 @@ class ExtraWork:
             )
             session.add(evidence)
             await session.flush()
+            self._set_consent_expiry(evidence)
             status(draft, "done", consent_id=evidence.id)
             audit(session, order, "client_requested_new_link")
         return await self.issue(order_id, draft.id)

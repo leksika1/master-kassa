@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from master_kassa.config import ConsentSettings
 from master_kassa.db.models import (
     Approval, AuditLog, Business, Client, ClientLimit, EstimateLine, PaymentOp,
     RefundOp, SavedPaymentMethod, WorkOrder, now,
@@ -25,7 +26,7 @@ from master_kassa.mcp.types import (
     WriteTool,
 )
 
-from .consent import from_action, recorded
+from .consent import extra_consent_expiry, from_action, recorded
 from .errors import GuardViolation
 from .extra_limit import limit_used
 
@@ -61,13 +62,19 @@ class Refund:
     receipt: dict
 
 
+class ExtraConsentExpired(GuardViolation):
+    def __init__(self):
+        super().__init__("client")
+
+
 class RulesGuard:
     def __init__(self, sessions: Sessions, transport: MCPTransport, return_url: str = "https://t.me/",
-                 *, tool_arguments: ToolArguments | None = None):
+                 *, tool_arguments: ToolArguments | None = None, consent_settings: ConsentSettings | None = None):
         self.sessions = sessions
         self._transport = transport
         self.return_url = return_url
         self.tool_arguments = tool_arguments or ToolArguments()
+        self.consent_settings = consent_settings or ConsentSettings()
 
     @staticmethod
     def _audit(session, tool, order_id, allowed, reason):
@@ -266,6 +273,10 @@ class RulesGuard:
         if master.amount != command.amount:
             raise GuardViolation("amount")
         await self._completed_receipt(session, order, client, command, master)
+        if command.purpose == Purpose.EXTRA:
+            expiry = extra_consent_expiry(consent, self.consent_settings.consent_ttl_hours)
+            if expiry is not None and expiry <= at:
+                raise ExtraConsentExpired()
         if not recorded(consent, order, at) or consent.actor_tg_id != client.tg_id:
             raise GuardViolation("client")
 

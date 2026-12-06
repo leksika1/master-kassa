@@ -1,5 +1,5 @@
 import os
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -10,17 +10,67 @@ from sqlalchemy import URL
 
 # The Go worker multiplies a signed 64-bit nanosecond duration by three.
 MAX_REMINDER_HOURS = ((2**63 - 1) // 3) / 3_600_000_000_000
+SERVICE_TIME = timezone(timedelta(hours=3), "MSK")
 
 
 def available_cpu_count() -> int:
     return getattr(os, "process_cpu_count", os.cpu_count)() or 1
 
 
-class Settings(BaseSettings):
+class ConsentSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_ignore_empty=True, extra="ignore", hide_input_in_errors=True,
     )
 
+    consent_reminder_minutes: Annotated[tuple[int, int], NoDecode] = (15, 60)
+    consent_evening_time: time = time(19)
+    quiet_hours: Annotated[tuple[time, time], NoDecode] = (time(22), time(9))
+    consent_ttl_hours: float = Field(default=24, gt=0, allow_inf_nan=False)
+
+    @field_validator("consent_reminder_minutes", mode="before")
+    @classmethod
+    def split_reminder_minutes(cls, value):
+        return value.split(",") if isinstance(value, str) else value
+
+    @field_validator("consent_reminder_minutes")
+    @classmethod
+    def check_reminder_minutes(cls, value: tuple[int, int]) -> tuple[int, int]:
+        first, second = value
+        if not 0 < first < second:
+            raise ValueError("Use two positive reminder intervals in increasing order")
+        return value
+
+    @field_validator("quiet_hours", mode="before")
+    @classmethod
+    def split_quiet_hours(cls, value):
+        return value.split("-") if isinstance(value, str) else value
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def check_quiet_hours(cls, value: tuple[time, time]) -> tuple[time, time]:
+        if any(boundary.tzinfo is not None for boundary in value):
+            raise ValueError("Use local service time for quiet hours")
+        return value
+
+    @field_validator("consent_evening_time")
+    @classmethod
+    def check_evening_time(cls, value: time) -> time:
+        if value.tzinfo is not None:
+            raise ValueError("Use local service time for the evening reminder")
+        return value
+
+    def quiet_until(self, at: datetime) -> datetime | None:
+        start, end = self.quiet_hours
+        local = at.astimezone(SERVICE_TIME)
+        day, current = local.date(), local.time()
+        if start <= current < end or (start > end and current < end):
+            return datetime.combine(day, end, SERVICE_TIME)
+        if start > end and current >= start:
+            return datetime.combine(day + timedelta(days=1), end, SERVICE_TIME)
+        return None
+
+
+class Settings(ConsentSettings):
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://master_kassa@127.0.0.1:5432/master_kassa"
     )
