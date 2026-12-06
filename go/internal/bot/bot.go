@@ -1,0 +1,217 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/leksika1/master-kassa/go/internal/mcp"
+	"github.com/leksika1/master-kassa/go/internal/rules"
+	"github.com/leksika1/master-kassa/go/internal/services"
+	"github.com/leksika1/master-kassa/go/internal/stt"
+	"github.com/leksika1/master-kassa/go/internal/worker"
+)
+
+type Runtime struct {
+	API     *API
+	BotName string
+	Orders  *services.Orders
+	Billing *services.Billing
+	Poller  *worker.Poller
+	Speech  stt.Transcriber
+	Fake    *mcp.Fake
+	state   map[int64]*dialog
+}
+type dialog struct {
+	kind, name, contact string
+	order, revision     int
+	prompts             map[int64]limitPrompt
+}
+type limitPrompt struct{ order, version int }
+
+func (r *Runtime) Run(ctx context.Context) {
+	r.state = map[int64]*dialog{}
+	var offset int64
+	backoff := time.Second
+	for ctx.Err() == nil {
+		updates, err := r.API.updates(ctx, offset)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			pause := backoff
+			var limited RetryAfter
+			if errors.As(err, &limited) {
+				pause = max(pause, time.Duration(limited))
+			}
+			timer := time.NewTimer(pause)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(2*backoff, 5*time.Second)
+			continue
+		}
+		backoff = time.Second
+		for _, update := range updates {
+			if ctx.Err() != nil {
+				return
+			}
+			r.handle(ctx, update)
+			offset = max(offset, update.ID+1)
+		}
+	}
+}
+func (r *Runtime) handle(ctx context.Context, update Update) {
+	if cb := update.Callback; cb != nil {
+		if cb.Message == nil || cb.Message.Chat.Type != "private" || cb.From.ID <= 0 {
+			return
+		}
+		parts := strings.Split(cb.Data, ":")
+		if len(parts) != 4 || parts[0] != "mk" {
+			return
+		}
+		id, err := strconv.Atoi(parts[2])
+		if err != nil {
+			return
+		}
+		handled, err := r.callback(ctx, cb, parts[1], id, parts[3])
+		if err != nil {
+			r.sendError(ctx, cb.Message.Chat.ID, err)
+		}
+		if handled {
+			_ = r.API.answer(ctx, cb.ID)
+		}
+		return
+	}
+	m := update.Message
+	if m == nil || m.Chat.Type != "private" || m.From == nil || m.From.ID <= 0 {
+		return
+	}
+	if err := r.message(ctx, m); err != nil {
+		r.sendError(ctx, m.Chat.ID, err)
+	}
+}
+
+func (r *Runtime) sendError(ctx context.Context, chat int64, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	text := "Действие не выполнено. Попробуйте ещё раз или обратитесь к мастеру."
+	var violation rules.Violation
+	var flow services.FlowError
+	if errors.As(err, &violation) || errors.As(err, &flow) {
+		text = err.Error()
+	} else {
+		slog.Error("bot_update_failed", "type", fmt.Sprintf("%T", err))
+	}
+	_, _ = r.API.Send(ctx, chat, text, nil)
+}
+
+func (r *Runtime) say(ctx context.Context, chat int64, text string, markup any) error {
+	_, err := r.API.Send(ctx, chat, text, markup)
+	return err
+}
+func (r *Runtime) long(ctx context.Context, chat int64, text string, markup any) error {
+	const limit = 3700
+	parts := []string{}
+	current := ""
+	for _, line := range strings.Split(text, "\n") {
+		chars := []rune(line)
+		for len(chars) > limit {
+			if current != "" {
+				parts = append(parts, current)
+				current = ""
+			}
+			parts = append(parts, string(chars[:limit]))
+			chars = chars[limit:]
+		}
+		if len([]rune(current))+len(chars)+1 > limit && current != "" {
+			parts = append(parts, current)
+			current = ""
+		}
+		if current != "" {
+			current += "\n"
+		}
+		current += string(chars)
+	}
+	if current != "" {
+		parts = append(parts, current)
+	}
+	for i, part := range parts {
+		var controls any
+		if i == len(parts)-1 {
+			controls = markup
+		}
+		if err := r.say(ctx, chat, part, controls); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) message(ctx context.Context, m *Message) error {
+	state := r.state[m.Chat.ID]
+	if strings.HasPrefix(m.Text, "/") {
+		name, args, _ := strings.Cut(m.Text, " ")
+		name, target, _ := strings.Cut(name, "@")
+		if target != "" && !strings.EqualFold(target, r.BotName) {
+			return nil
+		}
+		args = strings.TrimSpace(args)
+		name = strings.ToLower(name)
+		switch name {
+		case "/start":
+			return r.start(ctx, m, args, state)
+		case "/new":
+			return r.newOrder(ctx, m)
+		case "/orders":
+			return r.activeOrders(ctx, m)
+		case "/owner", "/reconcile", "/reconcile_refund":
+			return r.owner(ctx, m, name, args)
+		}
+		return nil
+	}
+	if state == nil {
+		return nil
+	}
+	switch state.kind {
+	case "limit":
+		if m.Text != "" {
+			return r.customLimit(ctx, m, state)
+		}
+	case "name", "contact", "asset":
+		if m.Text != "" {
+			return r.intake(ctx, m, state)
+		}
+	case "transcript":
+		if m.Voice != nil || m.Text != "" {
+			return r.transcript(ctx, m, state)
+		}
+	case "manual":
+		if m.Text != "" {
+			return r.manual(ctx, m, state)
+		}
+	}
+	return nil
+}
+
+func callbackAction(cb *Callback, text string) rules.HumanAction {
+	return rules.HumanAction{Actor: cb.From.ID, MessageID: cb.Message.ID, Event: "cb:" + cb.ID, Text: text}
+}
+func (r *Runtime) callback(ctx context.Context, cb *Callback, verb string, order int, arg string) (bool, error) {
+	switch verb {
+	case "join", "lim", "limitok", "card", "invoice", "retrylink", "retrycard", "retryinv", "fake":
+		return true, r.clientAction(ctx, cb, verb, order, arg)
+	case "open", "diag", "draft", "edit", "confirm", "begin", "done", "close":
+		return true, r.masterAction(ctx, cb, verb, order, arg)
+	default:
+		return false, nil
+	}
+}
