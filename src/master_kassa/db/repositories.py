@@ -1,16 +1,50 @@
 from dataclasses import fields
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from master_kassa.domain.estimate import Line
 from master_kassa.domain.receipt import Contact
 
-from .models import Approval, Client, EstimateLine, Notification, WorkOrder
+from .models import Approval, BusinessParticipant, Client, EstimateLine, Notification, WorkOrder
+
+OWNER_NOTICES = {"claim_proposal", "owner_reconciliation", "refund_manual", "external_refund_review"}
+MASTER_NOTICES = {"paid_master", "receipt_failed", "payment_failed_master", "provider_unknown", "overdue"}
+CLIENT_NOTICES = {"checkout", "reminder", "diagnostics_offer", "final_offer", "paid_client",
+                  "receipt_failed_client", "payment_failed_client", "claim_resolution"}
+REFUND_NOTICES = {"refund_status", "refund_receipt"}
+EXTRA_MASTER_NOTICES = {"decline", "question", "partial", "ready", "review", "canceled"}
+EXTRA_CLIENT_NOTICES = {"limit", "offer", "clarify", "answer", "canceled-card", "canceled-link", "extra-receipt"}
+
+
+def notice_role(kind: str, suffix: str) -> str | None:
+    extra = suffix.partition(":")[0] if kind == "extra_work" else None
+    if kind in OWNER_NOTICES:
+        return "owner"
+    if kind in MASTER_NOTICES or extra in EXTRA_MASTER_NOTICES:
+        return "master"
+    if kind in CLIENT_NOTICES or extra in EXTRA_CLIENT_NOTICES:
+        return "client"
+    return None
 
 
 async def locked_order(session: AsyncSession, order_id: int) -> WorkOrder | None:
     return await session.get(WorkOrder, order_id, with_for_update=True)
+
+
+async def participant_id(session: AsyncSession, business_id: int, tg_id: int) -> int:
+    statement = select(BusinessParticipant.id).where(
+        BusinessParticipant.business_id == business_id, BusinessParticipant.tg_id == tg_id,
+    )
+    existing = await session.scalar(statement)
+    if existing is not None:
+        return existing
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    await session.execute(insert(BusinessParticipant).values(business_id=business_id, tg_id=tg_id)
+                          .on_conflict_do_nothing(index_elements=["business_id", "tg_id"]))
+    return (await session.execute(statement)).scalar_one()
 
 
 async def order_lines(session: AsyncSession, order_id: int, *conditions) -> list[EstimateLine]:
@@ -34,9 +68,13 @@ async def approval_for_event(session, order_id, consent_type, event_key) -> Appr
     ))
 
 
-async def notify(session, order, recipient: int | None, kind: str, suffix: str, **data) -> None:
+async def notify(session, order, recipient: int | None, kind: str, suffix: str, *, role=None, **data) -> None:
     if recipient is None:
         return
+    role = role or notice_role(kind, suffix)
+    if role not in {"owner", "master", "client"}:
+        raise ValueError("Notification requires a recipient role")
     key = f"{order.id}:{kind}:{suffix}"
     if await session.scalar(select(Notification.id).where(Notification.key == key)) is None:
-        session.add(Notification(key=key, work_order_id=order.id, recipient=recipient, kind=kind, data=data))
+        session.add(Notification(key=key, work_order_id=order.id, recipient=recipient, recipient_role=role,
+                                 kind=kind, data=data))

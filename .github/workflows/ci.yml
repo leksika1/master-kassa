@@ -38,8 +38,14 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: python -m pip install -e ".[dev]"
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.lock -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e .
+          python -m pip check
       - run: pytest -q
       - name: Check PostgreSQL migrations
         env:
@@ -54,11 +60,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
       - name: Validate Dokploy Compose
         env:
           POSTGRES_PASSWORD: ci-placeholder
         run: docker compose -f compose.dokploy.yaml config -q
       - run: docker build -t master-kassa:ci .
+      - name: Audit Python packages in the image
+        run: |
+          docker run --rm master-kassa:ci python -m pip list --format=freeze --exclude master-kassa > image-requirements.txt
+          test -s image-requirements.txt
+          python -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/python" -m pip install --only-binary=:all: pip-audit==2.10.1
+          "$RUNNER_TEMP/pip-audit/bin/python" -m pip_audit --strict --no-deps --disable-pip -r image-requirements.txt -r requirements-dev.lock
       - name: Smoke-test the image
         run: |
           docker run --rm master-kassa:ci python -c "import master_kassa.bot.__main__"

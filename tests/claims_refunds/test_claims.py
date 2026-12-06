@@ -381,3 +381,88 @@ async def test_dispatcher_routes_free_text_and_owner_button(setup):
             },
         }))
         assert setup.provider.calls["create_refund"] == 1
+
+
+async def test_claim_provider_gets_redacted_complaint_and_db_keeps_original(setup, monkeypatch):
+    from pydantic import SecretStr
+
+    from master_kassa.llm.client import ChatCompletions
+    from master_kassa.llm.investigation import Investigation
+
+    chat = ChatCompletions(SecretStr("stub-key"), None, "test")
+    complaint = (
+        "После ремонта снова стучит. ФИО: Петров Пётр Петрович, "
+        "email client@example.invalid, +7 (999) 123-45-67, карта 4111 1111 1111 1111. "
+        "Номер авто А123ВС777, Telegram @private_handle, адрес: ул. Примерная, д. 17"
+    )
+
+    async def complete(**request):
+        message = next(item["content"] for item in request["messages"] if item["role"] == "user")
+        assert "снова стучит" in message
+        for secret in ("Петров", "client@example.invalid", "999", "4111", "А123ВС777", "private_handle", "Примерная"):
+            assert secret not in message
+        return SimpleNamespace(choices=[])
+
+    monkeypatch.setattr(chat._client.chat.completions, "create", complete)
+    setup.claims.investigator = Investigation(chat)
+    try:
+        claim_id = await setup.claims.submit(setup.order.id, action(CLIENT, 1010, complaint))
+    finally:
+        await chat.close()
+    async with setup.sessions() as session:
+        assert (await session.get(Approval, claim_id)).raw_text == complaint
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_revoked_employee_cannot_receive_queued_data_or_list_orders(setup, legacy):
+    from unittest.mock import AsyncMock
+
+    from master_kassa.bot.master import active_orders
+    from master_kassa.db.models import Business, now
+
+    await setup.claims.submit(setup.order.id, action(CLIENT, 1011, "Снова стучит после ремонта"))
+    open_order = await setup.orders.create(MASTER, "Второй клиент", "other@example.invalid", "Kia Rio")
+    assert open_order.id in {order.id for order in await setup.orders.master_orders(MASTER)}
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=ConnectionError))
+    delivery = Delivery(setup.sessions, setup.orders.business_id, bot, fake=True)
+    await delivery.tick()
+    assert {OWNER, MASTER, CLIENT} <= {call.args[0] for call in bot.send_message.await_args_list}
+    async with setup.sessions.begin() as session:
+        business = await session.get(Business, setup.orders.business_id)
+        business.owner_tg_ids = [404, MASTER]
+        business.master_tg_ids = [405, OWNER]
+        for notice in await session.scalars(select(Notification)):
+            if legacy:
+                notice.recipient_role = None
+            notice.next_attempt_at = now()
+    bot.send_message.reset_mock(side_effect=True)
+    bot.send_message.return_value = SimpleNamespace(message_id=1)
+    await delivery.tick()
+    recipients = {call.args[0] for call in bot.send_message.await_args_list}
+    assert recipients.isdisjoint({OWNER, MASTER})
+    assert recipients == {CLIENT}
+    assert not await setup.orders.master_orders(MASTER)
+    message = SimpleNamespace(from_user=SimpleNamespace(id=MASTER), answer=AsyncMock())
+    await active_orders(message, SimpleNamespace(orders=setup.orders))
+    assert str(open_order.id) not in message.answer.await_args.args[0]
+
+
+async def test_claim_rate_limit_stops_model_calls_for_one_client(setup, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from master_kassa.llm.investigation import InvestigationUnavailable
+    from master_kassa.services.request_limits import ExpensiveRequests, RequestLimitError
+
+    setup.orders.expensive = ExpensiveRequests(per_user=2)
+    run = AsyncMock(side_effect=InvestigationUnavailable)
+    monkeypatch.setattr(setup.claims.investigator, "run", run)
+    for event in range(2000, 2002):
+        await setup.claims.submit(setup.order.id, action(CLIENT, event, "Снова стучит"))
+    with pytest.raises(RequestLimitError, match="часто"):
+        await setup.claims.submit(setup.order.id, action(CLIENT, 2002, "Снова стучит"))
+    assert run.await_count == 2
+    await setup.claims.submit(setup.order.id, action(CLIENT, 2000, "Снова стучит"))
+    other = await setup.orders.create(MASTER, "Другой клиент", "other@example.invalid", "Kia Rio")
+    await setup.orders.bind(other.order_token, 203)
+    await setup.claims.submit(other.id, action(203, 2002, "Снова стучит"))
+    assert run.await_count == 3

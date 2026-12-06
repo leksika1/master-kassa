@@ -123,7 +123,10 @@ async def test_partial_reconfirmed_then_question_and_decline_are_auditable(shop)
     question = (await rows_for(shop, Approval, Approval.type == ConsentType.CLIENT_EXTRA))[-1]
     with pytest.raises(FlowError, match="Заказ не найден"):
         await shop.extra.answer(order.id, question.id, shop.action(CLIENT))
-    await shop.extra.answer(order.id, question.id, shop.action(MASTER, "Насос течёт через уплотнение."))
+    assert await shop.extra.answer(order.id, question.id, shop.action(MASTER, "Насос течёт через уплотнение."))
+    assert not await shop.extra.answer(order.id, question.id, shop.action(MASTER, "Повтор ответа."))
+    with pytest.raises(FlowError, match="уже"):
+        await shop.extra.check_question(order.id, question.id, MASTER)
     decline = shop.action(CLIENT, "не делайте")
     shop.llm.responses.append({"label": "no", "confidence": 0.99, "selection": []})
     assert await shop.extra.reply(order.id, revised.id, 1, decline, reply_to=101) == "no"
@@ -466,3 +469,26 @@ async def test_correcting_an_unconfirmed_draft_invalidates_old_confirmation(shop
     await shop.extra.complete(order.id, replacement, shop.action())
     [payment] = await extra_payments(shop, order)
     assert payment.amount == Decimal(350)
+async def test_extra_reply_events_are_scoped_to_the_business(shop):
+    from dataclasses import replace
+
+    from master_kassa.config import Settings
+    from master_kassa.rules.consent import HumanAction
+    from master_kassa.services.billing import Billing
+    from master_kassa.services.extra_work import ExtraWork
+    from master_kassa.services.extra_work_payments import ExtraWorkPoller
+    from master_kassa.services.orders import Orders, bootstrap
+
+    business = await bootstrap(shop.sessions, Settings(business_key="second", master_tg_ids=[MASTER]),
+                               shop.orders.catalog)
+    orders = Orders(shop.sessions, business.id, shop.orders.catalog, shop.orders.parser)
+    billing = Billing(orders, shop.billing.guard)
+    extra = ExtraWork(billing, shop.extra.classifier, shop.extra.writer)
+    second = replace(shop, orders=orders, billing=billing, extra=extra, poller=ExtraWorkPoller(extra, business.id))
+    event = HumanAction(CLIENT, 42, "msg:42", "Нет")
+    for tenant in (shop, second):
+        order = await tenant.start("0", card=False)
+        draft_id, outcome = await tenant.propose(order)
+        assert outcome == "awaiting"
+        assert await tenant.extra.reply(order.id, draft_id, 1, event, choice="no") == "no"
+        assert await tenant.extra.reply(order.id, draft_id, 1, event, choice="no") == "repeated"

@@ -24,6 +24,7 @@ from master_kassa.services.claims import Claims
 from master_kassa.services.extra_work_payments import ExtraWorkGuard, ExtraWorkPoller
 from master_kassa.services.orders import FlowError, Orders, bootstrap
 from master_kassa.services.refunds import Refunds
+from master_kassa.services.request_limits import RequestLimitError
 from master_kassa.stt import ApiTranscriber, LocalWhisper, SpeechToText, TranscriptionError
 from master_kassa.workers.poller import Poller
 
@@ -48,7 +49,7 @@ async def errors(event: ErrorEvent):
     exc, update = event.exception, event.update
     callback = update.callback_query
     message = update.message or (callback.message if callback else None)
-    if isinstance(exc, (FlowError, GuardViolation, TranscriptionError, EstimateParseError)):
+    if isinstance(exc, (FlowError, GuardViolation, TranscriptionError, EstimateParseError, RequestLimitError)):
         text = str(exc)
     else:
         logger.error("bot_update_failed type=%s", type(exc).__name__)
@@ -74,7 +75,8 @@ def build_dispatcher(runtime: Runtime, chat) -> Dispatcher:
     claims.register_claims(dp)
     orders = runtime.orders
     analytics = Analytics(orders.sessions, orders.business_id, orders.catalog)
-    owner_qa.register_owner_qa(dp, analytics, runtime.billing.guard, OwnerChatAdapter(chat) if chat is not None else None)
+    owner_qa.register_owner_qa(dp, analytics, runtime.billing.guard,
+                              OwnerChatAdapter(chat) if chat is not None else None, expensive=orders.expensive)
     return dp
 
 

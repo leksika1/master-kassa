@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -37,6 +37,24 @@ class Business(Base):
     default_limit: Mapped[Decimal] = mapped_column(MONEY)
     owner_tg_ids: Mapped[list[int]] = mapped_column(JSON)
     master_tg_ids: Mapped[list[int]] = mapped_column(JSON)
+
+
+class BusinessParticipant(Base):
+    __tablename__ = "business_participants"
+    __table_args__ = (UniqueConstraint("business_id", "tg_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id"))
+    tg_id: Mapped[int] = mapped_column(BigInteger)
+
+
+class DigestDelivery(Base):
+    __tablename__ = "digest_deliveries"
+
+    participant_id: Mapped[int] = mapped_column(ForeignKey("business_participants.id"), primary_key=True)
+    day: Mapped[date] = mapped_column(primary_key=True)
+    state: Mapped[str] = mapped_column(String(40))
+    retry_at: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Client(Base):
@@ -190,6 +208,7 @@ class Notification(Base):
     key: Mapped[str] = mapped_column(String(140), unique=True)
     work_order_id: Mapped[int] = mapped_column(ForeignKey("work_orders.id"))
     recipient: Mapped[int] = mapped_column(BigInteger)
+    recipient_role: Mapped[str | None] = mapped_column(String(8))
     kind: Mapped[str] = mapped_column(String(32))
     data: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, default=now)

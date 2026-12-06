@@ -5,6 +5,7 @@ from openai import AsyncOpenAI, BadRequestError, OpenAIError
 from pydantic import SecretStr
 
 from master_kassa.http import openai_http_client
+from master_kassa.llm.privacy import redact_personal_data
 
 
 class EmptyToolTurn(ValueError):
@@ -24,30 +25,33 @@ class ChatCompletions:
     async def close(self):
         await self._client.close()
 
+    def _scrub(self, value):
+        if isinstance(value, str):
+            return redact_personal_data(self._redact(value))
+        if isinstance(value, dict):
+            return {self._redact(key): self._scrub(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._scrub(item) for item in value]
+        return value
+
+    def _scrub_json(self, value: str) -> str:
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return self._scrub(value)
+        if isinstance(parsed, (dict, list)):
+            return json.dumps(self._scrub(parsed), ensure_ascii=False)
+        return self._scrub(value)
+
     async def tool_turn(self, messages: list[dict], tools: list[dict]) -> dict:
-        def scrub(value):
-            if isinstance(value, str):
-                return self._redact(value)
-            if isinstance(value, dict):
-                return {key: scrub(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [scrub(item) for item in value]
-            return value
-
-        def scrub_json(value: str) -> str:
-            try:
-                return json.dumps(scrub(json.loads(value)), ensure_ascii=False)
-            except ValueError:
-                return self._redact(value)
-
-        safe_messages = scrub(messages)
+        safe_messages = self._scrub(messages)
         for original, safe in zip(messages, safe_messages):
             if original.get("role") == "tool" and isinstance(original.get("content"), str):
-                safe["content"] = scrub_json(original["content"])
+                safe["content"] = self._scrub_json(original["content"])
             for call, safe_call in zip(original.get("tool_calls") or (), safe.get("tool_calls") or ()):
                 function = call.get("function") or {}
                 if isinstance(function.get("arguments"), str):
-                    safe_call["function"]["arguments"] = scrub_json(function["arguments"])
+                    safe_call["function"]["arguments"] = self._scrub_json(function["arguments"])
 
         try:
             result = await self._client.chat.completions.create(
@@ -71,7 +75,7 @@ class ChatCompletions:
     async def complete(self, system: str, request: str, schema: dict) -> str:
         messages = [
             {"role": "system", "content": self._redact(system)},
-            {"role": "user", "content": self._redact(request)},
+            {"role": "user", "content": self._scrub_json(request)},
         ]
         try:
             try:

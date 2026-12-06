@@ -14,6 +14,7 @@ from master_kassa.domain.receipt import ReceiptCustomer
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.llm.parser import EstimateParser
 from master_kassa.rules.consent import HumanAction, from_action
+from master_kassa.services.request_limits import ExpensiveRequests
 
 
 class FlowError(ValueError):
@@ -59,6 +60,7 @@ async def bootstrap(sessions, settings, catalog):
 class Orders:
     def __init__(self, sessions, business_id: int, catalog: Catalog, parser: EstimateParser):
         self.sessions, self.business_id, self.catalog, self.parser = sessions, business_id, catalog, parser
+        self.expensive = ExpensiveRequests()
 
     async def business(self) -> Business:
         async with self.sessions() as session:
@@ -222,6 +224,9 @@ class Orders:
 
     async def master_orders(self, actor: int) -> list[WorkOrder]:
         async with self.sessions() as session:
+            business = await session.get(Business, self.business_id)
+            if business is None or actor not in business.master_tg_ids:
+                return []
             return list(await session.scalars(select(WorkOrder).where(
                 WorkOrder.business_id == self.business_id, WorkOrder.master_tg_id == actor,
                 WorkOrder.status != OrderStatus.CLOSED,

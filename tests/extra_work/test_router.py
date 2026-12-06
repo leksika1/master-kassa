@@ -1,14 +1,40 @@
 from datetime import UTC, datetime
 from itertools import count
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import AnswerCallbackQuery, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.types import CallbackQuery, Chat, ForceReply, Message, Update, User
 
-from master_kassa.bot.extra_work import extra_renderer, register_extra_work
+from master_kassa.bot.extra_work import ask_master, extra_renderer, master_answer, register_extra_work
 from master_kassa.bot.notifications import Delivery
+
+
+async def test_master_must_reply_to_exact_prompt_before_forwarding():
+    saved = {}
+
+    async def set_data(data):
+        saved.update(data)
+
+    state = SimpleNamespace(set_state=AsyncMock(), set_data=set_data, clear=AsyncMock(),
+                            get_data=AsyncMock(return_value=saved))
+    master = SimpleNamespace(id=11)
+    request = AsyncMock(return_value=SimpleNamespace(message_id=42))
+    callback = SimpleNamespace(from_user=master, message=SimpleNamespace(answer=request), answer=AsyncMock())
+    extra = SimpleNamespace(check_question=AsyncMock(), answer=AsyncMock(return_value=True))
+    await ask_master(callback, SimpleNamespace(order=1, arg="2"), state, extra)
+    incoming = SimpleNamespace(from_user=master, message_id=44, text="Ответ для другого заказа",
+                               reply_to_message=SimpleNamespace(message_id=43), answer=AsyncMock())
+    await master_answer(incoming, state, extra)
+    extra.answer.assert_not_awaited()
+    state.clear.assert_not_awaited()
+    assert isinstance(request.await_args.kwargs["reply_markup"], ForceReply)
+    incoming.reply_to_message.message_id = 42
+    await master_answer(incoming, state, extra)
+    extra.answer.assert_awaited_once()
+    state.clear.assert_awaited_once()
 
 
 class TelegramSession(BaseSession):
