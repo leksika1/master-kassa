@@ -16,8 +16,10 @@ async def test_master_edits_and_approves_estimate(bot, audio):
     assert "Итого 1 600 ₽" in estimate["text"]
     assert len(bot.llm.audio.entries) == int(audio)
     await click(bot, MASTER, "Изменить", estimate, contains="Введите код и количество")
-    edited = await say(bot, MASTER, "OIL_CHANGE 2\nFILTER_OIL 1", button="Подтвердить")
-    assert "Итого 3 920 ₽" in edited["text"]
+    rejected = await say(bot, MASTER, "OIL_CHANGE 2\nFILTER_OIL 1", contains="Недопустимое количество")
+    assert "OIL_CHANGE" in rejected["text"]
+    edited = await say(bot, MASTER, "OIL_CHANGE 1\nFILTER_OIL 2", button="Подтвердить")
+    assert "Итого 3 040 ₽" in edited["text"]
     await click(bot, MASTER, "Подтвердить", edited, contains="Смета подтверждена")
     assert [call.name for call in bot.mcp.writes] == ["create_payment"]
 
