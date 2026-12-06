@@ -302,3 +302,28 @@ def build_router():
 
 
 router = build_router()
+
+
+async def unprompted_voice(message: Message, state: FSMContext, bot: Bot, runtime, extra):
+    """Accept a master's voice note sent without pressing the estimate or extra-work button."""
+    from .master import EstimateInput, voice_estimate
+
+    orders = await runtime.orders.master_orders(message.from_user.id)
+    if not orders:
+        return
+    for order in orders:
+        if order.status == OrderStatus.DIAGNOSTICS_PAID:
+            await state.set_state(EstimateInput.transcript)
+            await state.set_data({"order_id": order.id, "version": order.revision})
+            return await voice_estimate(message, bot, state, runtime)
+        if order.status == OrderStatus.IN_PROGRESS:
+            await state.set_state(ExtraInput.finding)
+            await state.set_data({"order_id": order.id})
+            return await finding_voice(message, state, bot, runtime, extra)
+    await message.answer("Откройте заказ через /orders и выберите действие, затем пришлите голосовое.")
+
+
+def register_unprompted_voice(dispatcher):
+    router = Router(name="unprompted-voice")
+    router.message.register(unprompted_voice, StateFilter(None), F.voice)
+    dispatcher.include_router(router)

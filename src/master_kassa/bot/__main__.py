@@ -80,6 +80,8 @@ def build_dispatcher(runtime: Runtime, chat) -> Dispatcher:
     analytics = Analytics(orders.sessions, orders.business_id, orders.catalog)
     owner_qa.register_owner_qa(dp, analytics, runtime.billing.guard,
                               OwnerChatAdapter(chat) if chat is not None else None, expensive=orders.expensive)
+    # Last resort: a master's voice note without a pressed button goes to the latest active order.
+    extra_work.register_unprompted_voice(dp)
     return dp
 
 

@@ -263,7 +263,7 @@ async def test_runtime_starts_offline_with_shared_guard_and_renderer(settings, s
     )
     assert settings.telegram_bot_token is None
     assert [router.name for router in dispatcher.sub_routers] == [
-        "client", "master", "owner", "extra_work", "claims", "owner_qa",
+        "client", "master", "owner", "extra_work", "claims", "owner_qa", "unprompted-voice",
     ]
     assert set(dispatcher.resolve_used_update_types()) == {"message", "callback_query"}
     assert dispatcher["runtime"] is runtime
