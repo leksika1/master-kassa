@@ -12,3 +12,4 @@ dist/
 precheck.md
 .build-tmp/
 go/.cache/
+go/**/.cache/
