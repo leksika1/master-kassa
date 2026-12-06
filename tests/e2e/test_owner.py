@@ -4,7 +4,7 @@ import pytest
 
 from .claim_flow import paid_order, refund_label, submit_claim
 from .flows import click, diagnose, new_order, say, settle
-from .openai_server import tool_results, tool_turn
+from .openai_server import tool_results, tool_turn, user_text
 from .support import OTHER, OWNER
 
 pytestmark = pytest.mark.e2e
@@ -31,6 +31,26 @@ async def test_owner_revenue_and_unpaid_answers_use_code_computed_totals(bot):
     await say(bot, OWNER, "/unpaid", contains="0,00 ₽")
     await say(bot, OWNER, "/digest", contains="Сводка за")
     assert len(bot.mcp.writes) == 1
+
+
+@pytest.mark.parametrize(("start", "separator", "end"), [
+    ("2026-11-25", " по ", "2026-12-05"),
+    ("2026-11-25", " — ", "2026-12-05"),
+    ("2026-11-25", "-", "2026-12-05"),
+    ("25.11.2026", "–", "05.12.2026"),
+])
+async def test_owner_revenue_calendar_range_survives_phone_masking(bot, start, separator, end):
+    phone = "+7 (999) 123-45-67"
+    period_text = start + separator + end
+
+    def revenue(body):
+        prompt = user_text(body)
+        assert period_text in prompt and phone not in prompt and "[redacted]" in prompt
+        return tool_turn(("revenue", {"start": "2026-11-25", "end": "2026-12-06"}))
+
+    bot.llm.expect(revenue)
+    bot.llm.expect(lambda body: {"metrics": list(tool_results(body)[-1]["metrics"])[:1]})
+    await say(bot, OWNER, f"Выручка {period_text}? Телефон {phone}", contains="Число оплат: 0")
 
 
 async def test_owner_refund_reason_answer_uses_refund_records(bot):

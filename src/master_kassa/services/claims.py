@@ -2,11 +2,12 @@ import asyncio
 import re
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 
-from master_kassa.db.models import Approval, Asset, Business, Client, PaymentOp, RefundOp, WorkOrder, now, utc
+from master_kassa.db.models import Approval, Asset, Business, Client, Notification, PaymentOp, RefundOp, WorkOrder, now, utc
 from master_kassa.db.repositories import approval_for_event, locked_order, notify
 from master_kassa.domain.states import ConsentType, OperationStatus, Purpose
 from master_kassa.llm.claim_tools import ClaimTools
@@ -19,6 +20,8 @@ from master_kassa.services.analytics import BUSINESS_TIME
 from master_kassa.services.orders import FlowError
 
 CLAIM = "client_claim"
+MANUAL_REVIEW = {"state": "review", "version": 1, "decision": "review",
+                 "owner_text": "Данных для предложения недостаточно. Проверьте обращение вручную."}
 ORDER_REFERENCE = re.compile(r"(?:\bзаказ(?:а|у|ом|е)?\s+|[#№]\s*)[#№]?\s*(\d{1,10})\b", re.I)
 DECISIONS = {
     "refund_full": "Полный возврат платежа",
@@ -73,36 +76,39 @@ class Claims:
             raise FlowError("Заказ с таким номером не найден среди ваших заказов.")
         return rows
 
-    async def _by_message(self, session, action, order_id):
-        claim = await session.scalar(select(Approval).join(WorkOrder).where(
+    async def _by_message(self, session, actor, event_key):
+        return await session.scalar(select(Approval).join(WorkOrder).where(
             WorkOrder.business_id == self.orders.business_id, Approval.type == CLAIM,
-            Approval.actor_tg_id == action.actor, Approval.event_key == action.event_key,
+            Approval.actor_tg_id == actor, Approval.event_key == event_key,
         ))
-        if claim and claim.work_order_id != order_id:
-            raise FlowError(f"Эта претензия уже оформлена по заказу №{claim.work_order_id}.")
-        return claim
+
+    async def existing_submission(self, actor, event_key):
+        async with self.sessions() as session:
+            claim = await self._by_message(session, actor, event_key)
+            return (claim.id, claim.work_order_id) if claim else None
 
     async def submit(self, order_id, action):
         complaint = action.text.strip()
         if not 1 <= len(complaint) <= 4000:
             raise FlowError("Опишите проблему сообщением до 4000 символов.")
         action = replace(action, text=complaint)
-        review = {"state": "review", "version": 1, "decision": "review",
-                  "owner_text": "Данных для предложения недостаточно. Проверьте обращение вручную."}
         with ExitStack() as admission:
             async with self.sessions.begin() as session:
                 # One Telegram message can open only one claim, even with concurrent order selections.
                 business = await session.get(Business, self.orders.business_id, with_for_update=True)
                 order, client = await self.orders.client_order(session, order_id, action.actor)
-                existing = await self._by_message(session, action, order_id)
+                existing = await self._by_message(session, action.actor, action.event_key)
                 if existing:
+                    if existing.work_order_id != order_id:
+                        raise FlowError(f"Эта претензия уже оформлена по заказу №{existing.work_order_id}.")
                     return existing.id
                 if not business.owner_tg_ids:
                     raise FlowError("Приём претензий пока недоступен. Обратитесь в сервис.")
                 admission.enter_context(self.orders.expensive.admit(action.actor))
                 model_text = redact_personal_data(complaint, (client.name, client.email, client.phone))
                 claim = from_action(order, action, CLAIM, Purpose.REFUND, None)
-                claim.details = review
+                # A review claim without an initial card is a durable investigation job.
+                claim.details = MANUAL_REVIEW
                 session.add(claim)
                 await session.flush()
 
@@ -111,19 +117,40 @@ class Claims:
                 async with asyncio.timeout(INVESTIGATION_DEADLINE):
                     details = await self._investigate(model_text, tools)
             except (InvestigationUnavailable, TimeoutError):
-                details = review
+                details = MANUAL_REVIEW
 
+        await self._finish_investigation(order_id, claim.id, details)
+        return claim.id
+
+    @staticmethod
+    def _with_initial_card():
+        return select(Notification.id).where(
+            Notification.work_order_id == Approval.work_order_id, Notification.kind == "claim_proposal",
+            Notification.data["claim_id"].as_integer() == Approval.id,
+        ).exists()
+
+    async def recover_investigations(self):
+        expired = now() - timedelta(seconds=INVESTIGATION_DEADLINE)
+        async with self.sessions() as session:
+            pending = (await session.execute(select(Approval.work_order_id, Approval.id).join(WorkOrder).where(
+                WorkOrder.business_id == self.orders.business_id, Approval.type == CLAIM,
+                Approval.created_at <= expired, Approval.details["state"].as_string() == "review",
+                Approval.details["version"].as_integer() == 1, ~self._with_initial_card(),
+            ).order_by(Approval.id).limit(50))).all()
+        for order_id, claim_id in pending:
+            await self._finish_investigation(order_id, claim_id, MANUAL_REVIEW)
+
+    async def _finish_investigation(self, order_id, claim_id, details):
         async with self.sessions.begin() as session:
             order = await locked_order(session, order_id)
             business = await session.get(Business, order.business_id)
-            saved = await session.get(Approval, claim.id)
-            if saved.details != review:
-                return claim.id
+            saved = await session.scalar(select(Approval).where(Approval.id == claim_id, ~self._with_initial_card()))
+            if saved is None or saved.details != MANUAL_REVIEW or not business.owner_tg_ids:
+                return
             saved.details = details
             RulesGuard._audit(session, "claim_investigation", order.id, details["state"] == "proposed",
                               details["decision"] if details["state"] == "proposed" else "manual_review")
             await self._owner_cards(session, order, business, saved)
-            return claim.id
 
     async def _investigate(self, complaint, tools):
         proposal = await self.investigator.run(complaint, tools)

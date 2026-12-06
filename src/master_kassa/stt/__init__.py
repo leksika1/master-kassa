@@ -1,7 +1,9 @@
 import asyncio
 import logging
+from concurrent.futures import Future
 from io import BytesIO
 from pathlib import Path
+from threading import Thread
 from time import perf_counter
 from typing import Protocol
 
@@ -41,8 +43,21 @@ class LocalWhisper:
 
     async def warm_up(self) -> None:
         started = perf_counter()
+        loaded = Future()
+
+        def load():
+            try:
+                model = self._load_model()
+            except Exception as exc:
+                loaded.set_exception(exc)
+            else:
+                loaded.set_result(model)
+
+        # Native model loading can outlive shutdown. Keep it out of asyncio's joined executor.
+        loaded.set_running_or_notify_cancel()
+        Thread(target=load, name="whisper-model-loader", daemon=True).start()
         try:
-            self._model = await asyncio.to_thread(self._load_model)
+            self._model = await asyncio.wrap_future(loaded)
         except Exception as exc:
             logger.warning("stt_model_load_failed seconds=%.2f error_type=%s",
                            perf_counter() - started, type(exc).__name__)

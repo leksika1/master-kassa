@@ -363,6 +363,17 @@ async def test_order_disambiguation_uses_client_owned_rows_and_buttons(setup):
                                message=SimpleNamespace(answer=answer))
     await select_order(callback, selected, SimpleNamespace(get_data=data), SimpleNamespace(claims=setup.claims))
     assert f"заказу №{setup.order.id}" in sent[-1]
+
+    async def lost_state():
+        return {}
+
+    acknowledgement = sent[-1]
+    await select_order(callback, selected, SimpleNamespace(get_data=lost_state), SimpleNamespace(claims=setup.claims))
+    assert sent == [acknowledgement, acknowledgement]
+    async with setup.sessions() as session:
+        cards = (await session.scalars(select(Notification).where(Notification.kind == "claim_proposal"))).all()
+        assert len(cards) == 1
+
     with pytest.raises(FlowError, match="уже оформлена"):
         await setup.claims.submit(order.id, action(CLIENT, original_message_id, "Снова стучит"))
 

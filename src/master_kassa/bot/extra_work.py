@@ -150,14 +150,23 @@ async def confirm_subset(callback: CallbackQuery, callback_data: Action, extra):
     await callback.answer()
 
 
-async def client_reply_target(message: Message, state: FSMContext, extra):
+async def client_reply_target(message: Message, state: FSMContext, extra, bot: Bot):
     actor = message.from_user.id
-    replied_to = message.reply_to_message.message_id
+    replied_to = message.reply_to_message
     explicit = (await state.get_data()).get("extra_reply")
-    if explicit and replied_to == explicit["message_id"]:
+    if explicit and replied_to.message_id == explicit["message_id"]:
         target = explicit["order"], explicit["draft"], explicit["version"]
     else:
-        target = await extra.find_reply(actor, reply_to=replied_to)
+        target = await extra.find_reply(actor, reply_to=replied_to.message_id)
+        if target is None and replied_to.from_user and replied_to.from_user.id == bot.id and replied_to.reply_markup:
+            # Telegram may include the original buttons even when the send response was lost.
+            for row in replied_to.reply_markup.inline_keyboard:
+                reply_button = next((button for button in row
+                                     if (button.callback_data or "").startswith("mk:x_reply:")), None)
+                if reply_button:
+                    action = Action.unpack(reply_button.callback_data)
+                    target = await extra.find_reply(actor, uncertain_offer=(action.order, action.arg))
+                    break
     return {"extra_target": target} if target else False
 
 

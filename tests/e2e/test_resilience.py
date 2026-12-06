@@ -1,9 +1,12 @@
+import asyncio
+import os
 import re
 
 import pytest
 
 from .flows import CARD, INVOICE, click, diagnose, finish, in_progress, invoice, marker, new_order, say, settle
-from .support import CLIENT, MASTER, OWNER
+from .postgres import connect
+from .support import CLIENT, MASTER, OTHER, OWNER
 
 pytestmark = pytest.mark.e2e
 
@@ -105,3 +108,72 @@ async def test_telegram_polling_recovers_after_server_error(bot):
     await bot.tg.calls.wait(lambda call: call.method == "getUpdates" and call.status == 502, after=mark)
     await say(bot, MASTER, "/new", contains="Как зовут клиента")
     assert not bot.mcp.writes
+
+
+@pytest.mark.parametrize("later_chat", [False, True], ids=["claim-recovery", "concurrent-chat"])
+async def test_interrupted_claim_and_completed_later_update_survive_restart(bot, database_url, later_chat):
+    await new_order(bot)
+    release = asyncio.Event()
+
+    async def blocked_investigation(body):
+        await release.wait()
+        return {}
+
+    mark = len(bot.llm.prompts.entries)
+    bot.llm.expect(blocked_investigation)
+    after = marker(bot)
+    complaint = "После ремонта снова стучит"
+    bot.tg.text(CLIENT, complaint)
+    claim_update_id = bot.tg.update_id
+    await bot.llm.prompts.wait(lambda _: True, after=mark)
+
+    connection = await connect(database_url)
+    try:
+        claims = await connection.fetch("SELECT id FROM approvals WHERE type = 'client_claim'")
+        assert len(claims) == 1
+        claim_id = claims[0]["id"]
+        assert await connection.fetchval("SELECT count(*) FROM notifications WHERE kind = 'claim_proposal'") == 0
+
+        if later_chat:
+            bot.tg.text(OTHER, "/start")
+            await bot.tg.wait_message(OTHER, contains="Откройте ссылку", after=after, timeout=3)
+        later_update_id = bot.tg.update_id
+        if later_chat:
+            # Another poll round lets the fast handler finish without acknowledging past the gap.
+            poll_mark = len(bot.tg.calls.entries)
+            await bot.tg.calls.wait(lambda call: call.method == "getUpdates", after=poll_mark)
+        assert bot.tg.acknowledged < claim_update_id
+        await bot.stop(crash=True)
+        await connection.execute("UPDATE approvals SET created_at = now() - interval '2 minutes' WHERE id = $1",
+                                 claim_id)
+        release.set()
+        await bot.start()
+        await bot.tg.wait_message(CLIENT, contains=f"Претензия №{claim_id}", after=after)
+        await bot.tg.wait_message(OWNER, contains="Нужна ручная проверка", after=after, timeout=4)
+        await bot.tg.calls.wait(lambda call: call.method == "getUpdates"
+                                and call.data.get("offset", 0) > later_update_id)
+        assert await connection.fetchval("SELECT count(*) FROM approvals WHERE type = 'client_claim'") == 1
+        assert await connection.fetchval("SELECT count(*) FROM notifications WHERE kind = 'claim_proposal'") == 1
+        assert sum(message["chat"]["id"] == OTHER for message in bot.tg.messages.entries[after:]) == int(later_chat)
+    finally:
+        release.set()
+        await connection.close()
+
+
+@pytest.mark.skipif(os.getenv("E2E_BOT_CMD"), reason="injects a Whisper stub into the bundled Python bot")
+async def test_shutdown_with_blocked_whisper_loader(harness):
+    (harness.folder / "faster_whisper.py").write_text(
+        "from pathlib import Path\n"
+        "from threading import Event\n"
+        "def WhisperModel(*args, **kwargs):\n"
+        "    Path('whisper-loading').touch()\n"
+        "    Event().wait()\n",
+        encoding="utf-8",
+    )
+    await harness.start(STT_MODE="local")
+    async with asyncio.timeout(5):
+        while not (harness.folder / "whisper-loading").exists():
+            await asyncio.sleep(0.05)
+    process = harness.process
+    await harness.stop()
+    assert process.returncode == 0

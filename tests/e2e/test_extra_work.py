@@ -1,6 +1,7 @@
 import pytest
 
 from .flows import EXTRA, check_receipt, click, finish, in_progress, invoice, marker, say, settle
+from .postgres import connect
 from .support import CLIENT, MASTER
 
 pytestmark = pytest.mark.e2e
@@ -71,3 +72,35 @@ async def test_order_cannot_close_until_approved_extra_is_paid(bot):
     await bot.tg.wait_message(CLIENT, contains="(допработы). Чек зарегистрирован", after=after)
     await click(bot, MASTER, "Закрыть заказ", paid, contains="Заказ закрыт")
     assert len(bot.mcp.writes) == 3
+
+
+@pytest.mark.parametrize("has_markup", [True, False])
+async def test_reply_to_extra_offer_with_lost_send_response(bot, database_url, has_markup):
+    _, working, _ = await in_progress(bot, save_card=True)
+    bot.tg.lose_send_response(where=lambda data: "Согласны?" in data["text"])
+    after = await propose(bot, working, code="COOLANT", phrase="антифриз")
+    offer = await bot.tg.wait_message(CLIENT, button="Написать ответ", after=after)
+    question = "Почему нужно менять антифриз?"
+    connection = await connect(database_url)
+    try:
+        if has_markup:
+            bot.llm.expect({"label": "question", "confidence": 0.99, "selection": []})
+        else:
+            offer = {key: value for key, value in offer.items() if key != "reply_markup"}
+        bot.tg.text(CLIENT, question, reply_to=offer)
+        update_id = bot.tg.update_id
+        await bot.tg.calls.wait(lambda call: call.method == "getUpdates" and call.data.get("offset", 0) > update_id)
+        assert await connection.fetchval("SELECT count(*) FROM approvals WHERE type = 'client_claim'") == 0
+        assert await connection.fetchval(
+            "SELECT count(*) FROM approvals WHERE raw_text = $1 AND details->>'classification' = 'question'", question,
+        ) == int(has_markup)
+        expected = "Вопрос отправлен мастеру" if has_markup else "Написать ответ"
+        await bot.tg.wait_message(CLIENT, contains=expected, after=after)
+        assert await connection.fetchval(
+            "SELECT count(*) FROM notifications WHERE delivery_uncertain_at IS NOT NULL AND data->>'offer' IS NOT NULL",
+        ) == 1
+        sends = [call for call in bot.tg.calls.entries
+                 if call.method == "sendMessage" and "Согласны?" in call.data["text"]]
+        assert [call.status for call in sends] == [0]
+    finally:
+        await connection.close()

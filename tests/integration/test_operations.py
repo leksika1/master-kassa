@@ -3,6 +3,7 @@ import os
 import re
 import signal
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,7 +13,7 @@ import yaml
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import GetMe, GetUpdates
-from aiogram.types import Update, User
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
@@ -21,6 +22,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
 from master_kassa.bot import __main__ as bot_app
+from master_kassa.bot import polling as telegram_polling
 from master_kassa.config import Settings
 from master_kassa.db.session import connect
 from master_kassa.rules.guard import RulesGuard
@@ -87,6 +89,59 @@ async def test_sigterm_drains_update_before_acknowledging_it(monkeypatch):
     assert received == [1000]
     assert requests == [None, 1001]
     assert [update.update_id for update in queued] == [1001]
+
+
+async def test_shutdown_leaves_queued_updates_and_does_not_ack_past_them(monkeypatch):
+    bot = Bot("999:test")
+    dispatcher = Dispatcher()
+    stopping = asyncio.Event()
+    started = asyncio.Queue()
+    first_done, second_done = asyncio.Event(), asyncio.Event()
+    actor = User(id=10, is_bot=False, first_name="Test")
+
+    def message(chat_id):
+        return Message(message_id=1, date=datetime.now(UTC), chat=Chat(id=chat_id, type="private"), from_user=actor)
+
+    queued = [
+        Update(update_id=1000, message=message(10)),
+        Update(update_id=1002, callback_query=CallbackQuery(
+            id="callback", chat_instance="10", from_user=actor, message=message(10),
+        )),
+        Update(update_id=1003, message=message(20)),
+        Update(update_id=1004, message=message(30)),
+    ]
+    offsets = []
+
+    async def telegram(bot, method, timeout=None):
+        if isinstance(method, GetMe):
+            return User(id=999, is_bot=True, first_name="Test", username="test_bot")
+        offsets.append(method.offset)
+        return [update for update in queued if method.offset is None or update.update_id >= method.offset]
+
+    async def handler(bot, update):
+        started.put_nowait(update.update_id)
+        gate = {1000: first_done, 1003: second_done}.get(update.update_id)
+        if gate is not None:
+            await gate.wait()
+
+    monkeypatch.setattr(bot.session, "make_request", telegram)
+    monkeypatch.setattr(dispatcher, "feed_update", handler)
+    monkeypatch.setattr(telegram_polling, "MAX_ACTIVE_CHATS", 2)
+    async with bot:
+        polling = asyncio.create_task(telegram_polling.poll_telegram(bot, dispatcher, RulesGuard(None, None), stopping))
+        try:
+            assert [await asyncio.wait_for(started.get(), 2) for _ in range(2)] == [1000, 1003]
+            assert started.empty()
+            second_done.set()
+            assert await asyncio.wait_for(started.get(), 2) == 1004
+            assert all(offset is None for offset in offsets)
+        finally:
+            stopping.set()
+            first_done.set()
+            second_done.set()
+            await asyncio.wait_for(polling, 2)
+    assert started.empty()
+    assert offsets[-1] == 1001
 
 
 async def test_getme_failure_does_not_prevent_financial_polling(monkeypatch, core_catalog):
