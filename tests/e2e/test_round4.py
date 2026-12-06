@@ -15,9 +15,8 @@ async def test_completed_extra_can_be_reoffered_after_refusal(bot):
     order, working, _ = await in_progress(bot, save_card=True, limit="1 000 ₽")
     after = await propose(bot, working, covered=True)
     ready = await bot.tg.wait_message(MASTER, button="Допработы выполнены", after=after)
-    token = re.search(r"\?start=([\w-]+)", order.qr["caption"])[1]
-    limit = await say(bot, CLIENT, f"/start {token}", button="Спрашивать каждый раз")
-    await click(bot, CLIENT, "Спрашивать каждый раз", limit, contains="отдельное согласование")
+    limit = bot.tg.history[CLIENT, order.welcome["message_id"]]
+    await click(bot, CLIENT, "Спрашивать каждый раз", limit, contains="согласуем отдельно")
     after = marker(bot)
     await click(bot, MASTER, "Допработы выполнены", ready, contains="Запросили согласие")
     first = await bot.tg.wait_message(CLIENT, contains="720 ₽", button="Отказаться", after=after)
@@ -71,8 +70,17 @@ async def test_canceled_refund_requires_fresh_owner_approval(bot):
 async def test_qr_recovers_existing_checkout_for_diagnostics_and_repair(bot):
     order = await new_order(bot)
     start = re.search(r"\?start=([\w-]+)", order.qr["caption"])[1]
-    diagnostics, _ = await diagnose(bot, order)
-    await say(bot, CLIENT, f"/start {start}", contains=diagnostics.result["confirmation_url"])
+    diagnostics, live = await diagnose(bot, order)
+    mark = len(bot.tg.calls.entries)
+    bot.tg.fail_once("editMessageText", 400, where=lambda data: data["message_id"] == live["message_id"],
+                     description="Bad Request: message is not modified")
+    bot.tg.text(CLIENT, f"/start {start}")
+    repeated = await bot.tg.calls.wait(lambda call: call.method == "editMessageText", after=mark)
+    assert repeated.status == 400  # Telegram reports that the same card is unchanged.
+    assert repeated.data["message_id"] == live["message_id"]
+    assert any(item.get("url") == diagnostics.result["confirmation_url"] for item in bot.tg.buttons(live))
+    refreshed = await click(bot, CLIENT, "3 000 ₽", live, button="✓ 3 000 ₽")
+    assert refreshed["message_id"] == live["message_id"]
     assert len(bot.mcp.writes) == 1
     _, ready, _ = await settle(bot, diagnostics, save_card=True)
     working = await begin(bot, await draft(bot, ready))
@@ -136,7 +144,7 @@ async def test_diagnostics_payment_is_visible_before_receipt_finishes(bot, outco
     payment_id = bot.mcp.pay(checkout.result["id"])
     receipt = next(row for row in bot.mcp.state.receipts.values() if row["payment_id"] == payment_id)
     receipt["status"] = "pending"
-    await bot.tg.wait_message(CLIENT, contains="Чек регистрируется", after=after)
+    await bot.tg.wait_message(CLIENT, contains="Диагностика оплачена ✓", after=after)
     paid = await bot.tg.wait_message(MASTER, contains="Чек регистрируется", button=DRAFT, after=after)
     assert "1 800 ₽" in paid["text"]
     await click(bot, MASTER, DRAFT, paid, contains="Пришлите список работ")
@@ -194,7 +202,7 @@ async def test_invoice_only_statuses_do_not_settle_direct_payment(bot, invalid):
     if invalid == "expired":
         bot.mcp.cancel(checkout.result["id"])
         retry = await bot.tg.wait_message(CLIENT, button="Новая ссылка", after=after)
-        await click(bot, CLIENT, "Новая ссылка", retry, contains="Запрос принят")
+        await click(bot, CLIENT, "Новая ссылка", retry, button="Оплатить диагностику — 1 800 ₽")
         replacement = bot.mcp.writes[-1]
         assert replacement.result["id"] != checkout.result["id"]
         checkout, link = replacement, retry

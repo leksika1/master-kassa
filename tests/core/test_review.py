@@ -260,13 +260,13 @@ async def test_stale_limit_button_and_unlimited_confirmation_cannot_restore_cons
     with pytest.raises(LimitOutdated):
         await core.billing.set_limit(order.id, core_action(CLIENT, 4), Decimal(2500), expected_version=version)
 
-    replies = []
-    async def answer(text, **kwargs):
-        replies.append((text, kwargs["reply_markup"]))
+    replies, refreshes = [], []
+    async def refresh_card(order_id, actor, *, force=False):
+        refreshes.append((order_id, actor, force))
     async def clear():
         return None
     state = SimpleNamespace(clear=clear)
-    runtime = SimpleNamespace(billing=core.billing)
+    runtime = SimpleNamespace(billing=core.billing, delivery=SimpleNamespace(refresh_card=refresh_card))
     current_version = await core.billing.limit_version(order.id, CLIENT)
     for index, (verb, arg) in enumerate([
         (old_amount.verb, old_amount.arg), ("lim", "5000"),
@@ -275,12 +275,12 @@ async def test_stale_limit_button_and_unlimited_confirmation_cannot_restore_cons
     ], start=5):
         callback = SimpleNamespace(
             id=f"old:{index}", from_user=SimpleNamespace(id=CLIENT),
-            message=SimpleNamespace(answer=answer, message_id=index),
+            message=SimpleNamespace(message_id=index),
         )
-        await change_limit(callback, state, runtime, verb, order.id, arg)
-    assert all("устарел" in reply or "изменились" in reply for reply, _ in replies[:2])
-    assert all("больше недоступен" in reply for reply, _ in replies[2:])
-    assert all(markup == limit_keyboard(order.id, current_version) for _, markup in replies)
+        replies.append(await change_limit(callback, state, runtime, verb, order.id, arg))
+    assert all("устарел" in reply or "изменились" in reply for reply in replies[:2])
+    assert all("больше недоступен" in reply for reply in replies[2:])
+    assert refreshes == [(order.id, CLIENT, True)] * len(replies)
     async with core.sessions() as session:
         updated = await session.get(ClientLimit, order.id)
         assert updated.amount == 0 and updated.unlimited is False

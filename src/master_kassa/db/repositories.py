@@ -8,14 +8,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from master_kassa.domain.estimate import Line
 from master_kassa.domain.receipt import Contact
 
-from .models import Approval, BusinessParticipant, Client, EstimateLine, Notification, WorkOrder
+from .models import Approval, BusinessParticipant, Client, EstimateLine, Notification, WorkOrder, now
+
+ORDER_CARD = "order_card"
+DIAGNOSTICS_LINK = "diagnostics_link"
 
 OWNER_NOTICES = {"claim_proposal", "owner_reconciliation", "refund_manual", "external_refund_review"}
 MASTER_NOTICES = {"paid_master", "diagnostics_paid_master", "receipt_failed", "payment_failed_master",
                   "provider_unknown", "overdue", "claim_redo_master", "claim_visit_request"}
 CLIENT_NOTICES = {"checkout", "reminder", "diagnostics_offer", "final_offer", "paid_client",
                   "receipt_failed_client", "payment_failed_client", "claim_resolution", "diagnostics_paid_client",
-                  "claim_visit_time"}
+                  "claim_visit_time", ORDER_CARD, DIAGNOSTICS_LINK}
 REFUND_NOTICES = {"refund_status", "refund_receipt"}
 EXTRA_MASTER_NOTICES = {"decline", "question", "partial", "ready", "review", "canceled"}
 EXTRA_CLIENT_NOTICES = {"limit", "offer", "subset", "clarify", "answer", "canceled-card", "canceled-link", "extra-receipt"}
@@ -68,6 +71,33 @@ async def approval_for_event(session, order_id, consent_type, event_key) -> Appr
     return await session.scalar(select(Approval).where(
         Approval.work_order_id == order_id, Approval.type == consent_type, Approval.event_key == event_key
     ))
+
+
+def order_card_key(order_id):
+    return f"{order_id}:{ORDER_CARD}:live"
+
+
+async def get_order_card(session, order_id):
+    return await session.scalar(select(Notification).where(Notification.key == order_card_key(order_id))
+                                .with_for_update())
+
+
+async def queue_order_card(session, order_id, recipient, *, force=False, existing_only=False):
+    card = await get_order_card(session, order_id)
+    if card is None:
+        if existing_only:
+            return
+        key = order_card_key(order_id)
+        insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+        await session.execute(insert(Notification).values(
+            key=key, work_order_id=order_id, recipient=recipient, recipient_role="client", kind=ORDER_CARD,
+            data={"revision": 1},
+        ).on_conflict_do_nothing(index_elements=[Notification.key]))
+        return
+    card.data = {**card.data, "revision": card.data["revision"] + 1, "force": force or card.data.get("force", False)}
+    if card.delivered_at is not None:
+        card.next_attempt_at = now()
+    card.delivered_at = None
 
 
 async def notify(session, order, recipient: int | None, kind: str, suffix: str, *, role=None, **data) -> None:

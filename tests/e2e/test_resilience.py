@@ -90,13 +90,16 @@ async def test_bot_restart_preserves_pending_checkout_without_duplicate_delivery
 
 
 async def test_telegram_rate_limit_retries_checkout_delivery(harness):
-    harness.tg.fail_once("sendMessage", 429, retry_after=1,
-                         where=lambda data: "К оплате за диагностика" in data["text"])
+    def has_diagnostics_link(data):
+        return any(button.get("url") for row in data.get("reply_markup", {}).get("inline_keyboard", [])
+                   for button in row)
+
+    harness.tg.fail_once("editMessageText", 429, retry_after=1, where=has_diagnostics_link)
     await harness.start()
     order = await new_order(harness)
-    call, _ = await diagnose(harness, order)
+    await diagnose(harness, order)
     attempts = [row for row in harness.tg.calls.entries
-                if row.method == "sendMessage" and call.result["id"] in row.data["text"]]
+                if row.method == "editMessageText" and has_diagnostics_link(row.data)]
     assert [row.status for row in attempts] == [429, 200]
     assert attempts[1].at - attempts[0].at >= 1
     assert len(harness.mcp.writes) == 1

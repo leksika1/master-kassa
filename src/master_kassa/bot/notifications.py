@@ -7,18 +7,21 @@ from aiogram.exceptions import TelegramRetryAfter
 from sqlalchemy import select
 
 from master_kassa.db.models import Business, Client, Notification, PaymentOp, WorkOrder, now, utc
-from master_kassa.db.repositories import REFUND_NOTICES, notice_role
+from master_kassa.db.repositories import DIAGNOSTICS_LINK, ORDER_CARD, REFUND_NOTICES, notice_role, queue_order_card
 from master_kassa.domain.states import OperationStatus, Purpose
 from master_kassa.services.claims import claim_client_label, claim_resolution_text
 from master_kassa.services.extra_work import NOTICE
+from master_kassa.services.orders import FlowError
 
 from .claims import proposal_card, visit_button
-from .keyboards import button, keyboard, limit_keyboard
+from .keyboards import button, keyboard
+from .order_card import LINK_PUSH, OrderCardDelivery, is_order_card_update, render_order_card
 from .session import REJECTED_REQUEST_ERRORS
-from .texts import ACCEPT_CHECKOUT, LIMIT_INSTRUCTIONS, START_CONSENT, final_work_text, money
+from .texts import final_work_text, money
 
 logger = logging.getLogger(__name__)
 PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL: "ремонт", Purpose.EXTRA: "допработы"}
+PAYMENT_PURPOSES = {**PURPOSES, Purpose.DIAGNOSTICS: "диагностику"}
 RETRY_DELAY = timedelta(minutes=2)
 
 
@@ -66,19 +69,17 @@ def render_notice(order, kind, data, fake):
         elif data["purpose"] == Purpose.FINAL:
             text = final_work_text(data["amount"], data.get("items", []))
         else:
-            text = f"К оплате за {subject} {price}"
+            text = f"К оплате за {PAYMENT_PURPOSES.get(data.get('purpose'), 'заказ')} {price}"
         if fake:
             text += "\nДемонстрационный платёж."
             markup = keyboard([button("Оплатить в демо", "fake", order, str(data["operation_id"]))])
         else:
             text += f"\n{data['url']}"
-        if kind == "checkout" and data["purpose"] == Purpose.DIAGNOSTICS:
-            text += "\n" + LIMIT_INSTRUCTIONS
-            limits = limit_keyboard(order, data.get("limit_version", 0))
-            markup = keyboard(*(markup.inline_keyboard if markup else []), *limits.inline_keyboard)
     elif kind == "diagnostics_offer":
-        text = "Диагностика готова. " + START_CONSENT.format(amount=price)
-        markup = keyboard([button(ACCEPT_CHECKOUT, "join", order)])
+        card = render_order_card(order, data["amount"], ready=True)
+        return card.text, card.markup
+    elif kind == DIAGNOSTICS_LINK:
+        return LINK_PUSH, None
     elif kind == "checkout_processing":
         text = "Проверяем оплату. Откройте заказ позже, чтобы увидеть статус."
     elif kind == "final_offer":
@@ -97,7 +98,7 @@ def render_notice(order, kind, data, fake):
         markup = keyboard(*controls)
     elif kind == "payment_failed_client":
         operation = str(data["operation_id"])
-        text = f"Оплата за {subject} на {price} отменена. Выберите способ повторной оплаты."
+        text = f"Оплата за {PAYMENT_PURPOSES.get(data.get('purpose'), 'заказ')} на {price} отменена. Выберите способ повторной оплаты."
         if data["purpose"] == Purpose.DIAGNOSTICS:
             markup = keyboard([button("Новая ссылка", "retrylink", order, operation)])
         else:
@@ -186,6 +187,40 @@ class Delivery:
     def __init__(self, sessions, business_id, bot, *, fake: bool, renderer=render):
         self.sessions, self.business_id, self.bot, self.fake = sessions, business_id, bot, fake
         self.renderer = renderer
+        self._card_lock = asyncio.Lock()
+        self.cards = OrderCardDelivery(sessions, bot, fake, self._retry_card)
+
+    async def refresh_card(self, order_id, actor, *, force=False):
+        async with self.sessions.begin() as session:
+            order = await session.get(WorkOrder, order_id, with_for_update=True)
+            client = await session.get(Client, order.client_id) if order and order.business_id == self.business_id else None
+            if client is None or client.tg_id != actor:
+                raise FlowError("Заказ не найден.")
+            await queue_order_card(session, order.id, actor, force=force)
+        await self._deliver_card(order_id)
+
+    async def _deliver_card(self, order_id):
+        async with self._card_lock:
+            async with self.sessions.begin() as session:
+                event = await session.scalar(select(Notification).where(
+                    Notification.work_order_id == order_id, Notification.kind == ORDER_CARD,
+                    Notification.delivered_at.is_(None), Notification.next_attempt_at <= now(),
+                    Notification.delivery_uncertain_at.is_(None),
+                ).with_for_update())
+                if event is None:
+                    return
+                order = await session.get(WorkOrder, order_id)
+                try:
+                    view = await self.cards.prepare(session, order, event)
+                except Exception as exc:
+                    event.next_attempt_at = now() + RETRY_DELAY
+                    logger.warning("order_card_render_failed id=%s type=%s", event.id, type(exc).__name__)
+                    return
+            if view is not None:
+                await self.cards.deliver(event, view)
+
+    async def _retry_card(self, event_id, seconds=None):
+        await self._retry(event_id, RETRY_DELAY if seconds is None else timedelta(seconds=max(1, seconds)))
 
     async def run(self):
         while True:
@@ -197,6 +232,7 @@ class Delivery:
 
     async def tick(self):
         for _ in range(50):
+            card_update = None
             async with self.sessions.begin() as session:
                 row = (await session.execute(select(Notification, WorkOrder, Business, Client.tg_id).join(
                     WorkOrder, WorkOrder.id == Notification.work_order_id
@@ -212,7 +248,7 @@ class Delivery:
                 if not self._authorized(event, order, business, client_tg_id):
                     event.delivered_at = now()
                     continue
-                if event.kind in {"checkout", "reminder"}:
+                if event.kind in {"checkout", "reminder", DIAGNOSTICS_LINK}:
                     operation = await session.get(PaymentOp, event.data["operation_id"])
                     if operation.status != OperationStatus.PENDING:
                         event.delivered_at = now()
@@ -222,19 +258,29 @@ class Delivery:
                     if operation.status != OperationStatus.UNKNOWN:
                         event.delivered_at = now()
                         continue
-                try:
-                    if event.kind == "claim_proposal" and "client_label" not in event.data:
-                        client = await session.get(Client, order.client_id)
-                        event.data = {**event.data, "client_label": claim_client_label(client, client_tg_id)}
-                    text, markup = self.renderer(event, self.fake)
-                    parts = list(_message_parts(event, text))
-                    part = parts[event.delivered_parts]
-                except Exception as exc:
-                    event.next_attempt_at = now() + RETRY_DELAY
-                    logger.warning("notification_render_failed id=%s type=%s", event.id, type(exc).__name__)
+                if is_order_card_update(event.kind, event.data):
+                    await queue_order_card(session, order.id, client_tg_id)
+                    event.delivered_at = now()
                     continue
-                last = event.delivered_parts == len(parts) - 1
-                event.delivery_uncertain_at = now()
+                if event.kind == ORDER_CARD:
+                    card_update = order.id
+                else:
+                    try:
+                        if event.kind == "claim_proposal" and "client_label" not in event.data:
+                            client = await session.get(Client, order.client_id)
+                            event.data = {**event.data, "client_label": claim_client_label(client, client_tg_id)}
+                        text, markup = self.renderer(event, self.fake)
+                        parts = list(_message_parts(event, text))
+                        part = parts[event.delivered_parts]
+                    except Exception as exc:
+                        event.next_attempt_at = now() + RETRY_DELAY
+                        logger.warning("notification_render_failed id=%s type=%s", event.id, type(exc).__name__)
+                        continue
+                    last = event.delivered_parts == len(parts) - 1
+                    event.delivery_uncertain_at = now()
+            if card_update is not None:
+                await self._deliver_card(card_update)
+                continue
             try:
                 sent = await self.bot.send_message(event.recipient, part, reply_markup=markup if last else None)
             except TelegramRetryAfter as exc:
