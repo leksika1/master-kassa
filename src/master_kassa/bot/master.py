@@ -130,6 +130,9 @@ async def master_action(callback: CallbackQuery, callback_data: Action, state: F
             await send_long(message, MANUAL_ESTIMATE.format(example=items[0].code) + "\n\n" + catalog)
     elif verb == "confirm":
         await runtime.orders.confirm(order_id, int(callback_data.arg), action_of(callback, "Подтвердить смету"))
+        if await state.get_state() in (EstimateInput.transcript.state, EstimateInput.manual.state):
+            if (await state.get_data()).get("order_id") == order_id:
+                await state.clear()
         await message.answer("Смета подтверждена.", reply_markup=keyboard([button("Начать работы", "begin", order_id)]))
     elif verb == "begin":
         await runtime.orders.begin_work(order_id, actor)

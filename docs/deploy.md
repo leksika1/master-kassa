@@ -21,7 +21,7 @@
 | `DATABASE_URL` | Полная строка подключения для внешней БД; для встроенной оставьте пустой. | Да |
 | `CODIFIER_PATH` | `codifiers/auto_service.yaml` (по умолчанию) или `codifiers/appliance_repair.yaml`. | Нет |
 | `BUSINESS_KEY` | Стабильный уникальный ключ сервиса; задайте перед первым запуском. | Нет |
-| `OWNER_TG_IDS` | Telegram ID владельцев через запятую; дают доступ к сверке. | Нет |
+| `OWNER_TG_IDS` | Telegram ID владельцев через запятую. При `MCP_MODE=real` нужен хотя бы один владелец. | Нет |
 | `MASTER_TG_IDS` | Telegram ID мастеров через запятую; обязателен хотя бы один. | Нет |
 | `TELEGRAM_BOT_TOKEN` | Токен BotFather, обязателен для запуска. | Да |
 | `TELEGRAM_PROXY` | Необязательный прокси только для Telegram, включая скачивание файлов. | Да |
@@ -55,6 +55,18 @@
 В Dokploy откройте **Deployments** и проверьте, что Postgres перешёл в `healthy`, `migrations` завершился с кодом `0`, а `bot` работает. Смотрите логи нужного сервиса; на сервере из каталога развёртывания можно использовать `docker compose -f compose.dokploy.yaml logs --tail=100 postgres migrations bot` с тем же именем Compose-проекта, что и у Dokploy. Не публикуйте `.env` или полный вывод `docker compose config` с реальными значениями.
 
 При неопределённом результате оплаты сначала сверьте операцию и её ID в кабинете ЮKassa. Владелец из `OWNER_TG_IDS` в личном чате с ботом запускает `/reconcile <номер операции> <ID в ЮKassa>` и проверяет статус в ответе. Команда сразу запускает сверку, поэтому проверяйте ID до отправки. Не инициируйте повторное списание вместо сверки.
+
+## Повтор уведомления после потери ответа Telegram
+
+В логе `notification_outcome_unknown` указан ID записи очереди. При завершении процесса во время отправки запись также остаётся с заполненным `delivery_uncertain_at`. Чтобы повторить попытку, остановите все экземпляры бота, проверьте запись и историю чата получателя. Если подтверждено отсутствие текущей части, сбросьте отметку попытки для проверенного ID в `psql`. Подставьте ID в переменную `notification_id`.
+
+```sql
+UPDATE notifications
+SET delivery_uncertain_at = NULL, next_attempt_at = CURRENT_TIMESTAMP
+WHERE id = :notification_id AND delivered_at IS NULL AND delivery_uncertain_at IS NOT NULL;
+```
+
+После запуска бот продолжит отправку с части после `delivered_parts`, то есть после уже подтверждённых Telegram частей.
 
 ## Откат
 

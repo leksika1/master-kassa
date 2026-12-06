@@ -16,6 +16,7 @@ from master_kassa.db.repositories import contact_of, snapshot
 from master_kassa.domain.receipt import receipt_for
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.llm.parser import EstimateParser
+from master_kassa.mcp.types import MCPError, MCPNotSent
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import Charge
 from master_kassa.services.extra_work import DRAFT, NOTICE, limit_balance
@@ -39,6 +40,49 @@ async def remaining(shop, order):
         current = await session.get(WorkOrder, order.id)
         client = await session.get(Client, order.client_id)
         return (await limit_balance(session, current, client)).available
+
+
+@pytest.mark.parametrize(("error", "status"), [
+    (MCPNotSent, OperationStatus.NOT_SENT), (MCPError, OperationStatus.UNKNOWN),
+])
+async def test_poller_recovers_only_extra_payment_that_was_not_sent(shop, monkeypatch, error, status):
+    order = await shop.start("3100")
+    draft, outcome = await shop.propose(order)
+    assert outcome == "approved"
+    healthy_request = shop.fake.request
+    failed = []
+
+    async def fail_payment(tool, arguments):
+        if tool == "create_payment":
+            failed.append(tool)
+            raise error("connection lost")
+        return await healthy_request(tool, arguments)
+
+    monkeypatch.setattr(shop.fake, "request", fail_payment)
+    with pytest.raises(GuardViolation) as exc:
+        await shop.extra.complete(order.id, draft, shop.action())
+    assert exc.value.reason == status
+    original, = await extra_payments(shop, order)
+    assert original.status == status
+    await shop.poller.tick()
+    assert failed == ["create_payment"]
+
+    monkeypatch.setattr(shop.fake, "request", healthy_request)
+    at = now() + timedelta(minutes=5)
+    monkeypatch.setattr("master_kassa.services.extra_work_payments.now", lambda: at, raising=False)
+    initial_calls = shop.fake.calls["create_payment"]
+    await shop.poller.tick()
+    await shop.poller.tick()
+
+    operation, = await extra_payments(shop, order)
+    assert operation.id == original.id
+    if status == OperationStatus.NOT_SENT:
+        assert shop.fake.calls["create_payment"] == initial_calls + 1
+        assert operation.status == OperationStatus.SUCCEEDED
+        assert operation.idempotency_key != original.idempotency_key
+    else:
+        assert shop.fake.calls["create_payment"] == initial_calls
+        assert operation.status == OperationStatus.UNKNOWN
 
 
 async def test_multiple_extra_charges_exact_boundary_and_final_bill(shop):

@@ -12,6 +12,7 @@ from master_kassa.llm.investigation import REFUNDS, InvestigationUnavailable
 from master_kassa.rules.consent import from_action
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.guard import RulesGuard
+from master_kassa.services.analytics import BUSINESS_TIME
 from master_kassa.services.orders import FlowError
 
 CLAIM = "client_claim"
@@ -27,7 +28,7 @@ PAYMENT_PURPOSES = {Purpose.DIAGNOSTICS: "диагностика", Purpose.FINAL
 
 
 def payment_label(payment):
-    date = utc(payment.provider_paid_at or payment.created_at).date().isoformat()
+    date = utc(payment.provider_paid_at or payment.created_at).astimezone(BUSINESS_TIME).date().isoformat()
     date_label = "оплачен" if payment.provider_paid_at else "создан"
     return f"№{payment.id} · {PAYMENT_PURPOSES[payment.purpose]} · {date_label} {date}"
 

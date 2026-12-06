@@ -3,18 +3,21 @@ from datetime import time, timedelta
 from types import SimpleNamespace
 
 import pytest
+from aiohttp import ClientConnectorError, ServerDisconnectedError
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import SendMessage
 from aiogram.types import Update
+from aiohttp_socks import ProxyConnectionError
 from sqlalchemy import select
 
-from master_kassa.bot.__main__ import errors
-from master_kassa.bot.owner_qa import register_owner_qa
+from master_kassa.bot.__main__ import build_bot, errors
+from master_kassa.bot.owner_qa import register_owner_qa, start_owner_digest
 from master_kassa.config import Settings
 from master_kassa.db.models import AuditLog, Business, Notification
 from master_kassa.llm.owner_agent import Call, Turn
 from master_kassa.services.analytics import Period
-from master_kassa.services.digest import ATTEMPT, UNKNOWN, DigestRejected, DigestSchedule
+from master_kassa.services.digest import ATTEMPT, DIGEST_TOOL, REJECTED, UNKNOWN, DigestRejected, DigestSchedule
 from master_kassa.services.owner_qa import OwnerQA
 from master_kassa.workers.poller import Poller
 
@@ -73,6 +76,58 @@ async def test_unknown_or_interrupted_digest_does_not_resend(seed, at, error, ev
         rows = list(await session.scalars(select(AuditLog).order_by(AuditLog.id)))
     assert rows[0].tool == ATTEMPT and rows[-1].tool == event
     assert all(entry.reason.endswith(at.date().isoformat()) for entry in rows)
+
+
+@pytest.mark.parametrize("connection_refused", [True, False])
+@pytest.mark.parametrize("proxied", [True, False])
+async def test_digest_retries_connection_failure_but_not_lost_response(
+    seed, at, monkeypatch, connection_refused, proxied,
+):
+    calls, accepted = [], []
+    payload = '{"ok": true, "result": {"message_id": 1, "date": 0, "chat": {"id": 101, "type": "private"}}}'
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            if len(calls) == 1 and connection_refused:
+                if proxied:
+                    raise ProxyConnectionError("Connection refused")
+                key = SimpleNamespace(host="api.telegram.org", port=443, ssl=True)
+                raise ClientConnectorError(key, ConnectionRefusedError("Connection refused"))
+            accepted.append(101)
+            if len(calls) == 1:
+                raise ServerDisconnectedError()
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def text(self):
+            return payload
+
+    def post(*args, **kwargs):
+        calls.append(101)
+        return Response()
+
+    async def create_session(self):
+        return SimpleNamespace(post=post)
+
+    async def run(schedule):
+        for after in (timedelta(0), timedelta(seconds=30), timedelta(minutes=5)):
+            await schedule.tick(at + after)
+
+    monkeypatch.setattr(AiohttpSession, "create_session", create_session)
+    monkeypatch.setattr(DigestSchedule, "run", run)
+    settings = Settings(_env_file=None, owner_digest_enabled=True, telegram_bot_token="123:offline",
+                        telegram_proxy="socks5://proxy.example.invalid:1080" if proxied else None)
+    async with build_bot(settings) as bot:
+        await start_owner_digest(settings, seed.analytics, bot)
+    assert accepted == [101]
+    async with seed.sessions() as session:
+        events = list(await session.scalars(select(AuditLog.tool).order_by(AuditLog.id)))
+    assert calls == ([101, 101] if connection_refused else [101])
+    assert events == ([ATTEMPT, REJECTED, ATTEMPT, DIGEST_TOOL] if connection_refused else [ATTEMPT, UNKNOWN])
 
 
 async def test_second_scheduler_does_not_send_while_first_delivery_is_in_flight(seed, at):
