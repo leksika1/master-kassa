@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -8,11 +9,13 @@ from pydantic import SecretStr
 
 from master_kassa.llm.client import ChatCompletions, EmptyToolTurn
 from master_kassa.llm.owner_prompts import OWNER_SYSTEM
-from master_kassa.llm.owner_tools import OwnerTools, ToolDenied, ToolFailure
+from master_kassa.llm.owner_scope import OwnerScope
+from master_kassa.llm.owner_tools import OwnerTools, ScopeMismatch, ToolDenied, ToolFailure
 from master_kassa.services.analytics import Report
 
 MAX_TURNS = 6
 MAX_CALLS = 12
+OPERATION_DEADLINE = 60
 NO_DATA = "Не удалось получить данные для ответа. Уточните вопрос или период."
 READ_ONLY = "В чате аналитики доступны только сведения о заказах и оплатах."
 
@@ -73,7 +76,7 @@ def render_metrics(content: str | None, metrics: dict[str, str]) -> str | None:
             raise ValueError("Expected one metrics field")
         return dict(pairs)
 
-    if not content or len(content) > 3700:
+    if not isinstance(content, str) or not content or len(content) > 3700:
         return None
     try:
         plan = json.loads(content, object_pairs_hook=plan_object)
@@ -92,6 +95,14 @@ class OwnerAgent:
         self.chat = chat
 
     async def answer(self, question: str, today: date, tools: OwnerTools) -> str:
+        try:
+            scope = OwnerScope.from_question(question, today)
+            async with asyncio.timeout(OPERATION_DEADLINE):
+                return await self._answer(question, today, tools, scope)
+        except (ValueError, TimeoutError, OverflowError):
+            return NO_DATA
+
+    async def _answer(self, question: str, today: date, tools: OwnerTools, scope: OwnerScope) -> str:
         messages = [
             {"role": "system", "content": OWNER_SYSTEM.format(today=today.isoformat())},
             {"role": "user", "content": question},
@@ -120,7 +131,9 @@ class OwnerAgent:
             ]})
             for call in turn.calls:
                 try:
-                    report = await tools.execute(call.name, call.arguments)
+                    report = await tools.execute(call.name, call.arguments, scope=scope)
+                except ScopeMismatch:
+                    return NO_DATA
                 except ToolFailure as exc:
                     denied |= isinstance(exc, ToolDenied)
                     payload = {"error": str(exc)}

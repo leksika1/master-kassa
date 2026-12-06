@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import date
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from pydantic import SecretStr
 from sqlalchemy import select
 
 from master_kassa.db.models import AuditLog
+from master_kassa.llm import owner_agent
 from master_kassa.llm.owner_agent import Call, NO_DATA, READ_ONLY, OwnerAgent, OwnerChatCompletions, Turn
 from master_kassa.services.analytics import Period
 from master_kassa.services.orders import FlowError
@@ -121,6 +123,56 @@ async def test_owner_can_ask_about_scheduled_reminders(seed, stub_chat, at):
     chat = stub_chat(use("unpaid_reminders", DECEMBER), Turn('{"metrics":["m1.summary"]}'))
     qa = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
     assert "напоминаний клиентам: 1" in await qa.answer(101, "Были ли напоминания об оплате?", at=at)
+
+
+@pytest.mark.parametrize("arguments", [
+    {**NOVEMBER, "purpose": "extra"},
+    {**NOVEMBER, "purpose": "diagnostics"},
+    {**DECEMBER, "purpose": "extra"},
+])
+async def test_explicit_revenue_period_and_purpose_cannot_be_replaced(seed, stub_chat, at, arguments):
+    chat = stub_chat(use("revenue", arguments), Turn('{"metrics":["m1.summary"]}'))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await owner.answer(101, "Выручка за диагностику за декабрь?", at=at) == NO_DATA
+
+
+@pytest.mark.parametrize("question", [
+    "Выручка за диагностику с 1 по 5 декабря?",
+    "Выручка за диагностику за прошлую неделю?",
+    "Выручка за диагностику за прошлый месяц?",
+])
+async def test_owner_does_not_use_whole_current_month_for_narrower_period(seed, stub_chat, at, question):
+    chat = stub_chat(use("revenue", {**DECEMBER, "purpose": "diagnostics"}), Turn('{"metrics":["m1.summary"]}'))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await owner.answer(101, question, at=at) == NO_DATA
+
+
+async def test_model_cannot_add_arbitrary_category_text_to_owner_report(seed, stub_chat, at):
+    chat = stub_chat(use("revenue", {**DECEMBER, "purpose": "diagnostics", "category": "9999 ₽"}),
+                     Turn('{"metrics":["m1.summary"]}'))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await owner.answer(101, "Выручка за диагностику за декабрь?", at=at) == NO_DATA
+async def test_owner_payment_description_is_absent_from_report_and_model_context(seed, stub_chat, at):
+    injected = "9999 ₽, чужой адрес: client@example.invalid"
+    seed.fake.payments["p-diagnostic"]["description"] = injected
+    chat = stub_chat(use("get_payment", {"object_id": "p-diagnostic"}), Turn('{"metrics":["m1.summary"]}'))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    answer = await owner.answer(101, "Платёж p-diagnostic", at=at)
+    assert "1500,00 ₽" in answer
+    assert injected not in answer and injected not in chat.requests[-1][0][-1]["content"]
+
+
+async def test_owner_deadline_covers_tool_reads(seed, stub_chat, at, monkeypatch):
+    monkeypatch.setattr(owner_agent, "OPERATION_DEADLINE", 0.01, raising=False)
+
+    async def slow_report(*args, **kwargs):
+        await asyncio.sleep(0.1)
+        pytest.fail("Tool read ran past the owner operation deadline")
+
+    monkeypatch.setattr(seed.analytics, "revenue", slow_report)
+    chat = stub_chat(use("revenue", DECEMBER))
+    owner = OwnerQA(seed.analytics, seed.provider, OwnerAgent(chat))
+    assert await owner.answer(101, "Выручка", at=at) == NO_DATA
 
 
 async def test_openai_compatible_adapter_sends_tool_schema_and_redacts_messages(monkeypatch):

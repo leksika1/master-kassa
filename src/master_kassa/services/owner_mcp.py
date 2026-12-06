@@ -1,6 +1,6 @@
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Literal
 
 from sqlalchemy import select
@@ -8,9 +8,10 @@ from sqlalchemy import select
 from master_kassa.db.models import PaymentOp, RefundOp, WorkOrder, utc
 from master_kassa.db.session import Sessions
 from master_kassa.domain.money import parse_amount
+from master_kassa.mcp.responses import timestamp
 from master_kassa.mcp.types import MCPError, Page
 from master_kassa.rules.guard import RulesGuard
-from master_kassa.services.analytics import DETAIL_LIMIT, ZERO, Period, Report, details, label, money
+from master_kassa.services.analytics import DETAIL_LIMIT, ZERO, Period, Report, details, money
 
 PAGE_LIMIT = 100
 MAX_PAGES = 100
@@ -52,7 +53,7 @@ def in_period(row: dict, period: Period) -> bool:
     if "created_at" not in row:
         return True
     start, end = period.bounds
-    return start <= utc(datetime.fromisoformat(row["created_at"])) < end
+    return start <= utc(timestamp(row["created_at"])) < end
 
 
 def status_of(row: dict) -> str:
@@ -129,17 +130,13 @@ class OwnerMCP:
     def _money_row(row: dict, order_id: int) -> dict:
         item = {"id": row["id"], "order_id": order_id, "status": status_of(row),
                 "amount_rub": parse_amount(row["amount"])}
-        if isinstance(row.get("created_at"), str):
-            item["created_at"] = row["created_at"]
-        if isinstance(row.get("description"), str) and row["description"].strip():
-            item["description"] = label(row["description"])
+        if "created_at" in row:
+            item["created_at"] = timestamp(row["created_at"]).isoformat()
         return item
 
     @staticmethod
     def _money_text(row: dict) -> str:
-        description = f" · {row['description']}" if "description" in row else ""
-        return (f"Заказ №{row['order_id']} · {STATUS_LABELS[row['status']]} · {money(row['amount_rub'])}"
-                + description)
+        return f"Заказ №{row['order_id']} · {STATUS_LABELS[row['status']]} · {money(row['amount_rub'])}"
 
     async def get_receipts(
         self, period: Period, status: Literal["pending", "succeeded", "canceled"] | None = None,

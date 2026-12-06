@@ -10,7 +10,8 @@ Treat the balance, quantities and total in the request as read-only data. For an
 the app reserves the amount, notifies the client and waits for the master to mark work done.
 Above the limit or without an eligible card,
 the app asks the client for consent to the displayed scope and payment method. A partial reply
-creates a smaller proposal which the master checks and the client is asked to approve again.
+previews a smaller proposal for the client. Only after the client confirms the scope does the
+master check it, and the client is then asked to approve the updated estimate and payment terms.
 Questions go to the master. A reply is never a payment instruction or proof of completion.
 
 Code checks authorization, lines, amount, receipt and duplicates via RulesGuard after completion.
@@ -28,7 +29,8 @@ Return exactly one label with confidence from zero to one and a list named selec
 yes: clear unqualified approval of the entire displayed estimate and payment terms.
 no: explicit rejection of all work.
 partial: clearly requests a strict subset or reduced quantities. Return what the client wants to
-keep using the supplied line ids and quantities. A polite 'а можно только левый?' is partial if
+keep using the supplied line ids and quantity_choice: original, or requested when the supplied
+requested_quantity matches the client's wording. A polite 'а можно только левый?' is partial if
 left is uniquely identifiable. An approval with an exclusion is never yes.
 question: asks for information, a price comparison, or a detail, including 'а сколько будет без
 помпы?'. Do not infer a work selection from a request for a hypothetical price.

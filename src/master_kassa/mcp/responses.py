@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import DecimalException
 
 from master_kassa.domain.money import parse_amount
@@ -9,6 +10,15 @@ def object_id(value: object) -> str:
     if not isinstance(value, str) or not 1 <= len(value) <= 128 or any(c.isspace() for c in value):
         raise MCPError("Invalid MCP object ID")
     return value
+
+
+def timestamp(value: object) -> datetime:
+    if not isinstance(value, str) or len(value) <= 10:
+        raise MCPError("Invalid MCP timestamp")
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise MCPError("Invalid MCP timestamp") from None
 
 
 def money_object(data: object) -> dict:

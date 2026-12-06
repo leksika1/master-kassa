@@ -538,8 +538,7 @@ class Poller:
         recipients.add(client_recipient)
         for recipient in recipients:
             await notify(session, order, recipient, "refund_status", f"{operation.id}:{status}:{recipient}",
-                         claim_id=claim_id, amount=str(operation.amount), status=status,
-                         message=claim.details.get("client_text") if claim and recipient == client_recipient else None)
+                         claim_id=claim_id, amount=str(operation.amount), status=status)
             if finalized_receipt:
                 await notify(session, order, recipient, "refund_receipt", f"{operation.id}:{recipient}",
                              claim_id=claim_id, status=finalized_receipt["status"],

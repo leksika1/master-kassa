@@ -6,9 +6,10 @@ from sqlalchemy import select
 
 from master_kassa.db.models import Approval, EstimateLine, PaymentOp, WorkOrder, utc
 from master_kassa.db.repositories import order_lines, snapshot
-from master_kassa.domain.money import parse_amount
+from master_kassa.domain.money import amount_json, parse_amount
 from master_kassa.domain.receipt import receipt_for
 from master_kassa.domain.states import Purpose
+from master_kassa.mcp.responses import object_id, page_object, refund_object, timestamp
 from master_kassa.mcp.types import MCPError
 from master_kassa.rules.guard import RulesGuard
 
@@ -163,17 +164,18 @@ class ClaimTools:
         if result["id"] != payment.payment_id or parse_amount(result["amount"]) != payment.amount:
             raise ValueError("Payment mismatch")
         status = self.guard.status_of(result)
+        dates = {field: timestamp(result[field]).isoformat() for field in ("created_at", "captured_at")
+                 if field in result}
         self.payment_reads[ref] = status
-        return {"status": status, "created_at": result.get("created_at"),
-                "captured_at": result.get("captured_at")}
+        return {"status": status, **dates}
 
     async def _refunds(self, ref):
-        return await self._page("get_refunds_list", ref, "next_cursor", ("status", "amount", "created_at"))
+        return await self._page("get_refunds_list", ref, "next_cursor")
 
     async def _receipts(self, ref):
-        return await self._page("get_receipts", ref, "cursor", ("status", "type", "registered_at"))
+        return await self._page("get_receipts", ref, "cursor")
 
-    async def _page(self, name, ref, cursor_key, fields):
+    async def _page(self, name, ref, cursor_key):
         key = (name, ref)
         cursors = self.cursors.setdefault(key, [])
         if cursors and cursors[-1] is None:
@@ -182,12 +184,31 @@ class ClaimTools:
         args = {"payment_id": payment_id, "limit": 25}
         if cursors:
             args[cursor_key] = cursors[-1]
-        page = await getattr(self.guard, name)(order_id=self.order_id, **args)
+        page = page_object(await getattr(self.guard, name)(order_id=self.order_id, **args))
         items = []
         for item in page["items"]:
-            if item.get("payment_id", payment_id if name == "get_receipts" else None) != payment_id:
+            if item.get("payment_id") != payment_id:
                 raise ValueError("Unexpected payment")
-            items.append({field: item[field] for field in fields if field in item})
+            if name == "get_receipts":
+                object_id(item.get("id"))
+                if item.get("type") not in ("payment", "refund") or item.get("status") not in (
+                    "pending", "succeeded", "canceled",
+                ):
+                    raise ValueError("Invalid receipt type or status")
+                if item["type"] == "refund":
+                    object_id(item.get("refund_id"))
+                elif "refund_id" in item:
+                    raise ValueError("Unexpected refund reference")
+                receipt = {"type": item["type"], "status": item["status"]}
+                if "registered_at" in item:
+                    receipt["registered_at"] = timestamp(item["registered_at"]).isoformat()
+                items.append(receipt)
+            else:
+                refund = refund_object(item)
+                result = {"status": refund["status"], "amount": amount_json(parse_amount(refund["amount"]))}
+                if "created_at" in refund:
+                    result["created_at"] = timestamp(refund["created_at"]).isoformat()
+                items.append(result)
         cursor = page.get("next_cursor")
         if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in cursors):
             raise ValueError("Invalid cursor")
@@ -196,7 +217,8 @@ class ClaimTools:
 
     def examined(self, ref):
         return (
-            ref in self.payment_reads and bool(self.cursors.get(("get_receipts", ref)))
-            and bool(self.cursors.get(("get_refunds_list", ref)))
-            and self.cursors[("get_refunds_list", ref)][-1] is None
+            ref in self.payment_reads and all(
+                self.cursors.get((name, ref), [])[-1:] == [None]
+                for name in ("get_receipts", "get_refunds_list")
+            )
         )

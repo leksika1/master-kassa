@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from master_kassa.db.models import Notification, PaymentOp, WorkOrder, now, utc
 from master_kassa.domain.states import OperationStatus, Purpose
+from master_kassa.services.claims import claim_resolution_text
 from master_kassa.services.extra_work import NOTICE
 
 from .claims import proposal_card
@@ -103,15 +104,14 @@ def render(notification, fake: bool):
     elif kind == "claim_proposal":
         text, markup = proposal_card(data)
     elif kind == "claim_resolution":
-        text = f"Претензия №{data['claim_id']}. {data['message']}"
+        text = f"Претензия №{data['claim_id']}. {claim_resolution_text(order, data.get('decision'))}"
     elif kind == "refund_status":
         text = f"Возврат {price} выполнен." if data["status"] == "succeeded" else f"Возврат {price} отменён."
         if data.get("claim_id"):
             text = f"Претензия №{data['claim_id']}. {text}"
         if data.get("fiscal"):
             text += f" Фискальный документ №{data['fiscal']}."
-        if data.get("message") and data["status"] == "succeeded":
-            text += f"\n{data['message']}"
+        text = prefix + text
     elif kind == "refund_manual":
         text = (f"Проверьте возврат {price} вручную в ЮKassa. "
                 f"Код операции {data['operation_key']}.")

@@ -34,6 +34,50 @@ async def proposal(setup, version=1):
         ))
 
 
+async def test_claim_saved_before_investigation_and_redo_text_uses_order(setup, monkeypatch):
+    setup.stub.output = {
+        "decision": "redo_without_refund", "payment_ref": None, "line_indexes": [],
+        "client_text": "По заказу 9001 вам вернули пять тысяч.",
+        "owner_text": "По заказу 9001 возврат уже выполнен.",
+    }
+    run = setup.claims.investigator.run
+
+    async def check_saved(complaint, tools):
+        async with setup.sessions() as session:
+            claim = await session.scalar(select(Approval).where(Approval.type == "client_claim"))
+            assert claim.raw_text == complaint
+        return await run(complaint, tools)
+
+    monkeypatch.setattr(setup.claims.investigator, "run", check_saved)
+    claim = await submit(setup)
+    card = await proposal(setup)
+    assert "9001" not in card.data["owner_text"]
+    assert str(setup.order.id) in card.data["owner_text"]
+    await setup.claims.approve(claim, 1, action(OWNER, 21))
+    async with setup.sessions() as session:
+        notice = await session.scalar(select(Notification).where(Notification.kind == "claim_resolution"))
+        assert f"заказу №{setup.order.id}" in notice.data["message"]
+        assert "повторный осмотр" in notice.data["message"]
+        assert "9001" not in notice.data["message"] and "вернули" not in notice.data["message"]
+    assert setup.provider.calls["create_refund"] == 0
+
+
+@pytest.mark.parametrize("invalid", [{"registered_at": {"private": True}}, {"payment_id": None},
+                                    {"payment_id": "foreign"}, {"type": []}, {"status": 1}])
+async def test_malformed_receipt_is_not_counted_as_claim_evidence(setup, monkeypatch, invalid):
+    async def receipts(*args, **kwargs):
+        return {"items": [{"id": "receipt-1", "type": "payment", "status": "succeeded",
+                           "payment_id": setup.payment.payment_id,
+                           "registered_at": "2026-12-06T10:00:00Z", **invalid}]}
+
+    monkeypatch.setattr(setup.claims.refunds.guard, "get_receipts", receipts)
+    await submit(setup)
+    assert (await proposal(setup)).data["state"] == "review"
+    assert json.loads(setup.stub.transcript[-1]["content"]) == {
+        "error": "Read failed or arguments did not match the selected order.",
+    }
+
+
 async def test_investigation_reads_scoped_evidence_and_denies_writes(setup):
     claim = await submit(setup)
     assert await submit(setup) == claim

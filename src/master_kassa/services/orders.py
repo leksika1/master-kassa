@@ -9,7 +9,7 @@ from sqlalchemy import select, update
 from master_kassa.codifier import Catalog
 from master_kassa.db.models import Approval, Asset, Business, Client, EstimateLine, PaymentOp, WorkOrder, now
 from master_kassa.db.repositories import locked_order, notify, order_lines, snapshot
-from master_kassa.domain.estimate import Line, estimate, total_amount
+from master_kassa.domain.estimate import check_draft_quantities, estimate, total_amount
 from master_kassa.domain.receipt import ReceiptCustomer
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
 from master_kassa.llm.parser import EstimateParser
@@ -149,7 +149,10 @@ class Orders:
     async def propose(self, order_id, actor, items, *, unmatched=(), voice_at=None, expected_revision=None):
         if any(code == self.catalog.diagnostics.code for code, _ in items):
             raise FlowError("Диагностика оплачивается отдельно и в смету ремонта не входит.")
-        lines = estimate(self.catalog, items) if items else []
+        try:
+            lines = estimate(self.catalog, items) if items else []
+        except ValueError as exc:
+            raise FlowError(str(exc)) from None
         if not lines and not unmatched:
             raise FlowError("Добавьте хотя бы одну позицию в смету.")
         async with self.sessions.begin() as session:
@@ -181,8 +184,13 @@ class Orders:
                                      EstimateLine.kind == "base", EstimateLine.status == LineStatus.PROPOSED)
             if not rows:
                 raise FlowError("Добавьте позиции в смету.")
+            lines = [snapshot(row) for row in rows]
+            try:
+                check_draft_quantities(self.catalog, lines)
+            except ValueError as exc:
+                raise FlowError(str(exc)) from None
             confirmation = from_action(order, action, ConsentType.MASTER_ESTIMATE, Purpose.FINAL,
-                                       total_amount([snapshot(row) for row in rows]))
+                                       total_amount(lines))
             session.add(confirmation)
             await session.flush()
             for row in rows:

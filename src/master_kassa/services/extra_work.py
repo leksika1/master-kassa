@@ -8,11 +8,11 @@ from master_kassa.db.models import (
     Approval, AuditLog, Client, ClientLimit, EstimateLine, Notification, PaymentOp, WorkOrder, now,
 )
 from master_kassa.db.repositories import approval_for_event, contact_of, locked_order, notify, order_lines, snapshot
-from master_kassa.domain.estimate import estimate, total_amount
+from master_kassa.domain.estimate import check_draft_quantities, estimate, total_amount
 from master_kassa.domain.money import rub
 from master_kassa.domain.receipt import receipt_for
 from master_kassa.domain.states import ConsentType, LineStatus, OperationStatus, OrderStatus, Purpose
-from master_kassa.llm.extra_work import ExplanationWriter, ReplyClassifier
+from master_kassa.llm.extra_work import EXPLANATIONS, ExplanationWriter, ReplyClassifier
 from master_kassa.rules.consent import HumanAction, from_action, recorded
 from master_kassa.rules.errors import GuardViolation
 from master_kassa.rules.extra_limit import RESERVATION_PREFIX, limit_used
@@ -82,7 +82,7 @@ class ExtraWork:
             if order.status != OrderStatus.IN_PROGRESS:
                 raise FlowError("Допработы можно предложить после начала ремонта.")
         parsed = await self.orders.parser.parse(action.text, self.orders.catalog)
-        unmatched = [*parsed.unmatched, *(item.source_phrase for item in parsed.items if item.confidence < 0.8)]
+        unmatched = parsed.unmatched
         if unmatched or not parsed.items:
             return None, [], unmatched
         try:
@@ -152,6 +152,7 @@ class ExtraWork:
                 raise FlowError("Попросите клиента открыть заказ через Telegram.")
             rows = await self._rows(session, order, draft)
             lines = {row.id: snapshot(row) for row in rows}
+            self._check_draft(list(lines.values()))
             balance = await limit_balance(session, order, client)
             method = await Billing._method(session, client.id)
         generated = None
@@ -168,6 +169,8 @@ class ExtraWork:
                 return draft.details["state"]
             client = await session.get(Client, order.client_id)
             rows = await self._rows(session, order, draft)
+            lines = [snapshot(row) for row in rows]
+            self._check_draft(lines)
             master = from_action(order, action, ConsentType.MASTER_ESTIMATE, Purpose.EXTRA, draft.amount,
                                  draft_id=draft.id)
             session.add(master)
@@ -192,8 +195,8 @@ class ExtraWork:
                 remaining = ("без ограничения суммы" if balance.available is None else
                              f"остаток {money(balance.available - draft.amount)}")
                 await tell(session, order, client.tg_id, f"limit:{draft.id}",
-                           f"Нашли: {draft.details['finding'][:700]}. Делаем за {money(draft.amount)} "
-                           f"в рамках вашего лимита ({remaining}).\n{items_text(lines.values())}")
+                           f"Мастер обнаружил дополнительные работы. Делаем за {money(draft.amount)} "
+                           f"в рамках вашего лимита ({remaining}).\n{items_text(lines)}")
                 await self._ready(session, order, draft)
                 audit(session, order, "covered_by_limit")
             else:
@@ -217,9 +220,7 @@ class ExtraWork:
         mode = "card" if method else "link"
         status(draft, "awaiting", offer_version=version, mode=mode,
                card=card_key(method) if method else None, last4=method.last4 if method else None)
-        explanation = f"Мастер сообщил: {draft.details['finding'][:700]}"
-        if generated:
-            explanation += f"\n{generated}"
+        explanation = generated or EXPLANATIONS["general"]
         target = f"{draft.id}.{version}"
         await tell(session, order, client.tg_id, f"offer:{target}",
                    f"{explanation}\n\n{items_text(snapshot(row) for row in rows)}\n\n"
@@ -308,6 +309,17 @@ class ExtraWork:
                 return "repeated"
             self._check_offer(draft, version)
             rows = await self._rows(session, order, draft)
+            if label == "yes" and not draft.details.get("done"):
+                self._check_draft([snapshot(row) for row in rows])
+            selected_lines = []
+            if label == "partial":
+                if not draft.details.get("done"):
+                    selection = {item.line_id: item.quantity for item in classified.selection}
+                    try:
+                        selected_lines = self._selected_lines(rows, selection)
+                    except ValueError:
+                        pass
+                label = "partial_preview" if selected_lines else "unclear"
             mode = draft.details["mode"]
             method = await Billing._method(session, client.id) if mode == "card" and label == "yes" else None
             usable_card = method is not None and card_key(method) == draft.details.get("card")
@@ -340,8 +352,15 @@ class ExtraWork:
                 status(draft, "payment_declined")
                 await tell(session, order, order.master_tg_id, f"decline:{evidence.id}",
                            f"Клиент отказался от ссылки на оплату выполненных допработ ({money(draft.amount)}).")
-            elif label == "partial" and not draft.details.get("done"):
-                await self._revise(session, order, draft, rows, evidence, classified.selection)
+            elif label == "partial_preview":
+                evidence.details = {**evidence.details, "selection": [
+                    {"line_id": line_id, "quantity": str(quantity)} for line_id, quantity in selection.items()
+                ]}
+                await tell(session, order, client.tg_id, f"subset:{evidence.id}",
+                           f"Подтвердите новый состав допработ на {money(total_amount(selected_lines))}.\n"
+                           f"{items_text(selected_lines)}\n\n"
+                           "Чтобы сохранить текущую смету, воспользуйтесь её кнопками.",
+                           buttons=[("Подтвердить состав", "x_subset", str(evidence.id))])
             elif label == "question":
                 await tell(session, order, order.master_tg_id, f"question:{evidence.id}",
                            f"Вопрос клиента по допработам\n{action.text}",
@@ -357,15 +376,54 @@ class ExtraWork:
             await self.issue(order_id, draft_id)
         return label
 
-    async def _revise(self, session, order, draft, rows, evidence, selection):
-        by_id = {item.line_id: item.quantity for item in selection}
-        lines = [replace(snapshot(row), quantity=by_id[row.id], total=rub(row.unit_price * by_id[row.id]))
-                 for row in rows if row.id in by_id]
-        if any(line.total <= 0 for line in lines):
-            raise FlowError("Стоимость оставшейся позиции меньше копейки. Уточните количество.")
-        evidence.details = {**evidence.details, "selection": [
-            {"line_id": item.line_id, "quantity": str(item.quantity)} for item in selection
-        ]}
+    def _check_draft(self, lines):
+        try:
+            check_draft_quantities(self.orders.catalog, lines)
+        except ValueError as exc:
+            raise FlowError(str(exc)) from None
+
+    def _selected_lines(self, rows, selection):
+        catalog = self.orders.catalog.by_code
+        lines = []
+        for row in rows:
+            if row.id not in selection:
+                continue
+            item = catalog.get(row.code)
+            if item is None:
+                raise FlowError("Уточните позицию в смете.")
+            quantity = item.checked_quantity(selection[row.id])
+            total = rub(row.unit_price * quantity)
+            if quantity > row.quantity or total <= 0:
+                raise FlowError("Уточните количество для оставшейся позиции.")
+            lines.append(replace(snapshot(row), quantity=quantity, total=total))
+        if not lines or len(lines) != len(selection) or total_amount(lines) >= sum(row.total for row in rows):
+            raise FlowError("Выберите меньший состав из текущей сметы.")
+        self._check_draft(lines)
+        return lines
+
+    async def confirm_selection(self, order_id, preview_id, action):
+        async with self.sessions.begin() as session:
+            order, _ = await self.orders.client_order(session, order_id, action.actor)
+            self._open(order)
+            evidence = await session.get(Approval, preview_id)
+            if (evidence is None or evidence.work_order_id != order.id or evidence.actor_tg_id != action.actor
+                    or evidence.type != ConsentType.CLIENT_EXTRA
+                    or evidence.details.get("classification") not in {"partial_preview", "partial"}):
+                raise FlowError("Предложенный состав не найден.")
+            if evidence.details.get("confirmed_message_id"):
+                return "repeated"
+            draft = await self._get_draft(session, order, evidence.details["draft_id"])
+            self._check_offer(draft, evidence.details["offer_version"])
+            rows = await self._rows(session, order, draft)
+            selection = {item["line_id"]: item["quantity"] for item in evidence.details["selection"]}
+            lines = self._selected_lines(rows, selection)
+            evidence.details = {**evidence.details, "classification": "partial",
+                                "confirmed_message_id": action.message_id, "confirmed_event_key": action.event_key}
+            await self._revise(session, order, draft, rows, evidence, lines)
+            audit(session, order, "client_partial_confirmed")
+            return "partial"
+
+    async def _revise(self, session, order, draft, rows, evidence, lines):
         status(draft, "revised")
         for row in rows:
             row.status = LineStatus.DECLINED
@@ -374,7 +432,7 @@ class ExtraWork:
             draft.details["finding"], parent=draft.id,
         )
         await tell(session, order, order.master_tg_id, f"partial:{revised.id}",
-                   f"Клиент предложил сократить допработы. Подтвердите обновлённую смету "
+                   f"Клиент подтвердил новый состав допработ. Проверьте обновлённую смету "
                    f"на {money(revised.amount)}.\n{items_text(lines)}",
                    buttons=[("Подтвердить смету", "x_confirm", str(revised.id))])
 

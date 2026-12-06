@@ -2,13 +2,16 @@ from datetime import UTC, datetime
 from itertools import count
 from types import SimpleNamespace
 
+import pytest
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from sqlalchemy import select
 
 from master_kassa.bot.extra_work import extra_renderer, register_extra_work
 from master_kassa.bot.notifications import Delivery
+from master_kassa.db.models import EstimateLine
 
 
 class TelegramSession(BaseSession):
@@ -37,7 +40,8 @@ class TelegramSession(BaseSession):
         yield  # BaseSession requires an async iterator.
 
 
-async def test_dispatcher_text_to_extra_checkout(shop):
+@pytest.mark.parametrize("shorten", [False, True])
+async def test_dispatcher_text_to_extra_checkout(shop, shorten):
     order = await shop.start("0", card=False)
     telegram = TelegramSession()
     dp = Dispatcher(runtime=SimpleNamespace(orders=shop.orders))
@@ -73,7 +77,7 @@ async def test_dispatcher_text_to_extra_checkout(shop):
             await dp.feed_update(bot, Update(update_id=event, callback_query=callback))
 
         await message(11, f"/extra {order.id}")
-        await message(11, "антифриз x 1")
+        await message(11, "помпа; антифриз x 1" if shorten else "антифриз x 1")
         shop.llm.responses.append({"reason": "general"})
         await press(telegram.messages[-1])
         await delivery.tick()
@@ -83,6 +87,28 @@ async def test_dispatcher_text_to_extra_checkout(shop):
         await message(22, "Вопрос по диагностике", unrelated)
         assert other_messages == ["Да, давайте!", "Вопрос по диагностике"]
         assert len(shop.llm.requests) == 1
+        if shorten:
+            async with shop.sessions() as session:
+                coolant = await session.scalar(select(EstimateLine.id).where(
+                    EstimateLine.kind == "extra", EstimateLine.code == "COOLANT",
+                ))
+            shop.llm.responses.append({
+                "label": "partial", "confidence": 0.99,
+                "selection": [{"line_id": coolant, "quantity_choice": "original"}],
+            })
+            await message(22, "Оставьте только антифриз", offer)
+            await delivery.tick()
+            preview = next(sent for sent in telegram.messages if "Подтвердите новый состав" in sent.text)
+            assert preview.chat.id == 22 and "700 ₽" in preview.text
+            assert not any("Проверьте обновлённую смету" in sent.text for sent in telegram.messages)
+            await press(preview)
+            await delivery.tick()
+            revised = next(sent for sent in telegram.messages if "Проверьте обновлённую смету" in sent.text)
+            assert revised.chat.id == 11 and "700 ₽" in revised.text
+            shop.llm.responses.append({"reason": "general"})
+            await press(revised)
+            await delivery.tick()
+            offer = next(sent for sent in reversed(telegram.messages) if "Согласны?" in sent.text)
         shop.llm.responses.append({"label": "yes", "confidence": 0.99, "selection": []})
         await message(22, "Да, давайте!", offer)
         await delivery.tick()

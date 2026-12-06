@@ -143,6 +143,14 @@ REPLIES = {
 }
 
 
+async def confirm_subset(callback: CallbackQuery, callback_data: Action, extra):
+    outcome = await extra.confirm_selection(
+        callback_data.order, int(callback_data.arg), action_of(callback, "Подтвердить состав"),
+    )
+    await callback.message.answer(REPLIES[outcome])
+    await callback.answer()
+
+
 async def client_reply_target(message: Message, state: FSMContext, extra):
     actor = message.from_user.id
     replied_to = message.reply_to_message.message_id
@@ -203,6 +211,7 @@ def build_router():
     router.callback_query.register(new_extra, Action.filter(F.verb == "x_new"))
     router.callback_query.register(change_extra, Action.filter(F.verb.in_({"x_confirm", "x_done", "x_retry"})))
     router.callback_query.register(client_reply, Action.filter(F.verb.in_({"x_yes", "x_no", "x_reply"})))
+    router.callback_query.register(confirm_subset, Action.filter(F.verb == "x_subset"))
     router.callback_query.register(ask_master, Action.filter(F.verb == "x_answer"))
     return router
 

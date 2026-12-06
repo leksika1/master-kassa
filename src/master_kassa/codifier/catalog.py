@@ -4,9 +4,9 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-from master_kassa.domain.money import MAX_AMOUNT, Price
+from master_kassa.domain.money import MAX_AMOUNT, Price, Quantity
 
 
 def normalize(text: str) -> str:
@@ -15,6 +15,7 @@ def normalize(text: str) -> str:
 
 ShortText = Annotated[str, Field(min_length=1, max_length=128)]
 Limit = Annotated[Decimal, Field(ge=0, max_digits=14, decimal_places=2)]
+QUANTITY = TypeAdapter(Quantity)
 
 
 class ConfigModel(BaseModel):
@@ -34,11 +35,33 @@ class Item(ConfigModel):
     name: ShortText
     synonyms: list[ShortText] = Field(min_length=1)
     unit: str = Field(min_length=1, max_length=16)
+    min_quantity: Quantity = Decimal("0.001")
+    max_quantity: Quantity = Decimal("10000")
     price: Price
     vat_code: int = Field(strict=True, ge=1, le=12)
     payment_subject: Literal["service", "commodity"]
     category: ShortText
     diagnostics: bool = False
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "Item":
+        if self.min_quantity > self.max_quantity:
+            raise ValueError(f"{self.code}: min_quantity больше max_quantity")
+        if self.diagnostics and not self.min_quantity <= 1 <= self.max_quantity:
+            raise ValueError(f"{self.code}: диапазон диагностики должен включать количество 1")
+        return self
+
+    def checked_quantity(self, value: object) -> Decimal:
+        try:
+            quantity = QUANTITY.validate_python(value)
+            if self.min_quantity <= quantity <= self.max_quantity:
+                return quantity
+        except ValueError:
+            pass
+        raise ValueError(
+            f"Недопустимое количество для «{self.code}». "
+            f"Введите от {self.min_quantity} до {self.max_quantity} {self.unit}."
+        )
 
 
 class Warranty(ConfigModel):
